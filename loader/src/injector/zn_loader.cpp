@@ -46,12 +46,10 @@ std::string getProcessName() {
     return pos == std::string::npos ? p : p.substr(pos + 1);
 }
 
-constexpr char kZnMemfdName[] = "zn-module";
-
 bool loadEntry(const zygiskd::ZnPlanEntry& entry, bool* via_system, bool* unloaded_on_fail) {
     *via_system = false;
     *unloaded_on_fail = false;
-    void* lib = modloader::Dlopen(entry.lib_fd.get(), kZnMemfdName, via_system);
+    void* lib = modloader::Dlopen(entry.lib_fd.get(), kZnModuleMemfdName, via_system);
     if (!lib) {
         LOGE("ZN: load %s (fd %d) failed", entry.lib_path.c_str(), entry.lib_fd.get());
         zygiskd::ReportZnModule(entry.lib_path, false);
@@ -122,6 +120,13 @@ bool loadEntry(const zygiskd::ZnPlanEntry& entry, bool* via_system, bool* unload
 
 }  // namespace
 
+// Boundary note: ZN modules are loaded pre-fork in Zygote (or in hyos_spawner) and
+// retain a raw pointer to our ZygiskNextAPI vtable inside libzygisk.so for the lifetime
+// of the child process. Even if a ZN module temporarily unhooks every PLT/inline entry,
+// it may still invoke api->pltHook / api->connectCompanion from a background thread at
+// any time, so g_zn_resident must keep libzygisk.so mapped to prevent UAF. When no ZN
+// module was loaded (e.g. Denylist / Excluded app on a pure-Zygisk setup), both flags
+// stay false and libzygisk.so unmaps cleanly with zero residual VMAs.
 bool hasResidentState() {
     return g_zn_resident.load(std::memory_order_acquire) || zn::hook::hasActiveHooks();
 }
@@ -160,7 +165,7 @@ void loadAllModules(unsigned char connect_retry) {
     // modules leave no memfd mapping and no solist entry, so only scrub when at least
     // one module fell back to the system loader.
     if (system_loaded > 0) {
-        clean_linker_trace(kZnMemfdName, system_loaded, system_unloaded, /*unload_soinfo=*/true);
+        clean_linker_trace(kZnModuleMemfdName, system_loaded, system_unloaded, /*unload_soinfo=*/true);
     }
 }
 

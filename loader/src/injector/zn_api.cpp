@@ -5,7 +5,9 @@
 
 #include "elf_util.h"
 #include "logging.hpp"
+#include "module_loader.hpp"
 #include "zn_hook.hpp"
+#include "zygisk.hpp"
 
 #if defined(__riscv)
 #include <dobby_compat.h>
@@ -113,6 +115,7 @@ void api_forEachSymbols(ZnSymbolResolver* resolver,
 // ZN API v4 Runtime: the HyperOS Rust Runtime (HYOS)
 constexpr int kMaxHyosModules = 16;
 bool g_hyos_runtime = false;
+bool g_hyos_anon_mem = false;
 ZygiskNextHyosModule g_hyos_modules[kMaxHyosModules] = {};
 int g_hyos_module_count = 0;
 bool g_hyos_fired = false;
@@ -151,6 +154,10 @@ typedef int (*HyosSetcontextFn)(uid_t uid, int is_system_server, const char* se_
 typedef int (*HyosSetnameFn)(pthread_t thread, const char* name);
 HyosSetcontextFn g_orig_setcontext = nullptr;
 HyosSetnameFn g_orig_setname = nullptr;
+bool g_plt_setcontext_hooked = false;
+bool g_plt_setname_hooked = false;
+void* g_inline_setcontext_target = nullptr;
+void* g_inline_setname_target = nullptr;
 bool g_hyos_warned = false;
 
 dev_t g_spawner_dev = 0;
@@ -158,6 +165,53 @@ ino_t g_spawner_inode = 0;
 
 char g_cap_process_name[256] = {};
 bool g_cap_has_process_name = false;
+
+int hyosSetcontextHook(uid_t uid, int is_system_server, const char* se_info, const char* pkg_name);
+int hyosSetnameHook(pthread_t thread, const char* name);
+
+// Remove spawner-only specialization hooks inside the forked app child before handing
+// control to ZN modules: keeps libc.so/libselinux.so .text clean on the fallback inline
+// path and avoids clobbering any hooks a module installs during onAppSpecialized().
+// Keep g_orig_setcontext / g_orig_setname non-null for in-flight wrapper safety.
+void hyosCleanupChildHooks() {
+    bool need_plt_commit = false;
+    if (g_plt_setcontext_hooked && g_spawner_inode != 0 && g_orig_setcontext != nullptr) {
+        if (lsplt::RegisterHook(g_spawner_dev, g_spawner_inode, "selinux_android_setcontext",
+                                reinterpret_cast<void*>(g_orig_setcontext), nullptr)) {
+            need_plt_commit = true;
+        } else {
+            LOGW("HYOS: failed to register PLT unhook for selinux_android_setcontext");
+        }
+        g_plt_setcontext_hooked = false;
+    }
+    if (g_plt_setname_hooked && g_spawner_inode != 0 && g_orig_setname != nullptr) {
+        if (lsplt::RegisterHook(g_spawner_dev, g_spawner_inode, "pthread_setname_np",
+                                reinterpret_cast<void*>(g_orig_setname), nullptr)) {
+            need_plt_commit = true;
+        } else {
+            LOGW("HYOS: failed to register PLT unhook for pthread_setname_np");
+        }
+        g_plt_setname_hooked = false;
+    }
+    if (need_plt_commit && !lsplt::CommitHook()) {
+        LOGW("HYOS: failed to commit spawner PLT unhooks in child");
+    }
+
+    if (g_inline_setcontext_target != nullptr) {
+        void* target = g_inline_setcontext_target;
+        g_inline_setcontext_target = nullptr;
+        if (!zn::hook::inlineUnhook(target, reinterpret_cast<void*>(hyosSetcontextHook))) {
+            LOGW("HYOS: failed to unhook fallback inline selinux_android_setcontext at %p", target);
+        }
+    }
+    if (g_inline_setname_target != nullptr) {
+        void* target = g_inline_setname_target;
+        g_inline_setname_target = nullptr;
+        if (!zn::hook::inlineUnhook(target, reinterpret_cast<void*>(hyosSetnameHook))) {
+            LOGW("HYOS: failed to unhook fallback inline pthread_setname_np at %p", target);
+        }
+    }
+}
 
 bool readProcCmdline(char* out, size_t max_len) {
     if (!out || max_len == 0) return false;
@@ -209,6 +263,21 @@ void hyosDeliverAppSpecialized(const char* pkg_name, const char* se_info) {
     const size_t length = std::min(selected.size(), sizeof(process_name) - 1);
     memcpy(process_name, selected.data(), length);
     process_name[length] = '\0';
+
+    hyosCleanupChildHooks();
+
+    // If hyos_spawner's own SELinux domain denied execmem on RX segments pre-fork,
+    // re-run anonymization now that the child has transitioned into appdomain and
+    // before module callbacks can spawn threads that mutate .data/.bss mid-mremap.
+    if (g_hyos_anon_mem) {
+        modloader::WithImagesLocked(
+            [](void*) {
+                spoof_virtual_maps("libzygisk.so", /*private_only=*/true,
+                                   /*clear_write_permission=*/false);
+                spoof_module_maps(/*clear_write_permission=*/true);
+            },
+            nullptr);
+    }
 
     ZnHyosAppSpecializeArgs args = {process_name, package_name, se_info_buf};
     LOGI("HYOS app specialized: process=%s package=%s se_info=%s", process_name,
@@ -289,21 +358,22 @@ void hyosInstallHooks() {
 
     // PLT hooks on the spawner image first: they need no execmem, which the spawner's
     // SELinux domain is unlikely to have.
-    auto pltHookSpawner = [](const char* symbol, void* hook, void** orig) {
+    auto pltHookSpawner = [](const char* symbol, void* hook, void** orig, bool* hooked_flag) {
         if (g_spawner_inode == 0 || *orig) return;
         void* backup = nullptr;
         if (lsplt::RegisterHook(g_spawner_dev, g_spawner_inode, symbol, hook, &backup) &&
             lsplt::CommitHook() && backup) {
             *orig = backup;
+            *hooked_flag = true;
             LOGI("HYOS: PLT hooked %s in hyos_spawner", symbol);
         } else {
             LOGW("HYOS: PLT hook of %s failed, falling back to inline hook", symbol);
         }
     };
     pltHookSpawner("selinux_android_setcontext", reinterpret_cast<void*>(hyosSetcontextHook),
-                   reinterpret_cast<void**>(&g_orig_setcontext));
+                   reinterpret_cast<void**>(&g_orig_setcontext), &g_plt_setcontext_hooked);
     pltHookSpawner("pthread_setname_np", reinterpret_cast<void*>(hyosSetnameHook),
-                   reinterpret_cast<void**>(&g_orig_setname));
+                   reinterpret_cast<void**>(&g_orig_setname), &g_plt_setname_hooked);
 
     // 2. Fallback Inline Hook (ZNN style)
     if (!g_orig_setcontext) {
@@ -314,6 +384,7 @@ void hyosInstallHooks() {
         }
         if (fn && inlineHookRaw(fn, reinterpret_cast<void*>(hyosSetcontextHook),
                                 reinterpret_cast<void**>(&g_orig_setcontext))) {
+            g_inline_setcontext_target = fn;
             LOGI("HYOS: inline hooked selinux_android_setcontext at %p", fn);
         }
     }
@@ -325,6 +396,7 @@ void hyosInstallHooks() {
         }
         if (fn && inlineHookRaw(fn, reinterpret_cast<void*>(hyosSetnameHook),
                                 reinterpret_cast<void**>(&g_orig_setname))) {
+            g_inline_setname_target = fn;
             LOGI("HYOS: inline hooked pthread_setname_np at %p", fn);
         }
     }
@@ -452,6 +524,7 @@ bool isHyosSpawner() {
 
 void initHyosRuntime() {
     g_hyos_runtime = true;
+    g_hyos_anon_mem = is_anonymous_memory_enabled();
     g_spawner_pid = static_cast<pid_t>(syscall(__NR_getpid));
     LOGI("ZN: HyperOS Runtime enabled in pid %d", getpid());
 }
