@@ -38,6 +38,31 @@ pub const MAX_LOG_LEVEL: LevelFilter = LevelFilter::Info;
 /// or hot install invalidates by renaming the live module directory away.
 pub const PATH_MODULES_DIR: &str = "/data/adb/modules";
 
+/// Default runtime work directory (`/data/system_de/nyazygisk` unless overridden at build time).
+pub const DEFAULT_WORK_DIR: &str = match option_env!("WORK_DIRECTORY") {
+    Some(v) => v,
+    None => "/data/system_de/nyazygisk",
+};
+
+/// Control socket filename inside the work directory (`<work_dir>/init_monitor`).
+pub const MONITOR_SOCKET_NAME: &str = "init_monitor";
+/// Exclusive flock filename inside the work directory (`<work_dir>/init_monitor.lock`),
+/// matching `init_bridge::kLockName` for seamless hotinstall interoperability with v2.7.
+pub const MONITOR_LOCK_NAME: &str = "init_monitor.lock";
+/// Resident PID 1 lifecycle bridge library filename (`libsys_bridge.so`).
+pub const BRIDGE_LIB_NAME: &str = "libsys_bridge.so";
+/// Dynamic `zn_modules.txt` target file read by `libsys_bridge.so` (`<work_dir>/init_targets`).
+pub const INIT_TARGETS_FILE_NAME: &str = "init_targets";
+
+/// Exit codes returned by `zygisk-ptrace{64,32} trace ...`.
+pub const TRACE_OK: i32 = 0;
+#[allow(dead_code)]
+pub const TRACE_FAILED: i32 = 1;
+pub const TRACE_MAPPED_ONLY: i32 = 2;
+pub const TRACE_DEFERRED: i32 = 3;
+#[allow(dead_code)]
+pub const TRACE_ROLLBACK_FAILED: i32 = 4;
+
 // --- IPC Constants ---
 // These are magic numbers used in communication with the controller.
 
@@ -49,6 +74,44 @@ pub const DAEMON_SET_INFO: i32 = 5;
 pub const DAEMON_SET_ERROR_INFO: i32 = 6;
 /// IPC code indicating that the Android system server has started.
 pub const SYSTEM_SERVER_STARTED: i32 = 7;
+
+/// Commands sent over the `init_monitor` UNIX datagram control socket.
+#[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
+#[repr(i32)]
+pub enum MonitorCommand {
+    Start = 1,
+    Stop = 2,
+    Exit = 3,
+    ZygoteInjected = 4,
+    DaemonSetInfo = 5,
+    DaemonSetErrorInfo = 6,
+    SystemServerStarted = 7,
+    Rearm = 8,
+}
+
+/// 1-byte reply returned by `MonitorCommand::Rearm`.
+#[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
+#[repr(u8)]
+pub enum RearmResult {
+    Injecting = 0,
+    AlreadyHooked = 1,
+    NoZygote = 2,
+    Failed = 3,
+    Deferred = 4,
+}
+
+impl RearmResult {
+    #[allow(dead_code)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Injecting => "Injecting",
+            Self::AlreadyHooked => "AlreadyHooked",
+            Self::NoZygote => "NoZygote",
+            Self::Failed => "Failed",
+            Self::Deferred => "Deferred",
+        }
+    }
+}
 
 /// Defines the set of actions that can be requested from the daemon over its main Unix socket.
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
@@ -72,8 +135,13 @@ pub enum DaemonSocketAction {
     RefreshModules,
     /// Register a `SOCK_DGRAM` broker socketpair end created in `hyos_spawner` so
     /// specialized app children can request ZN companion streams via `SCM_RIGHTS`
-    /// without connecting to `cp64.sock`. Must stay last to match `SocketAction` in `daemon.hpp`.
+    /// without connecting to `cp64.sock`.
     RegisterZnCompanionBroker,
+    /// Same target plan as `GetZnPlan`, but backed by regular files labeled
+    /// `u:object_r:system_file:s0` under `<TMP_PATH>/zn_libs` for non-zygote
+    /// services whose SELinux domain forbids `su:memfd_file`. Must stay last to
+    /// match `SocketAction` in `daemon.hpp`.
+    GetZnFilePlan,
 }
 
 bitflags! {
