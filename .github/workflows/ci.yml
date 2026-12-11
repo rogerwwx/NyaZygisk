@@ -9,7 +9,7 @@ run-name: >-
 on:
   workflow_dispatch:
   push:
-    branches: [ master, codex/a17-debug ]
+    branches: [ main, codex/a17-debug ]
     tags: [ v* ]
   pull_request:
   merge_group:
@@ -142,7 +142,7 @@ jobs:
           path: zygiskd/build/symbols/debug/
 
       - name: Publish artifacts to Telegram
-        if: success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        if: success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
