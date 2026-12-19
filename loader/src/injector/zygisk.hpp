@@ -26,7 +26,7 @@ void hookJniNativeMethods(JNIEnv *env, const char *clz, JNINativeMethod *methods
 
 void clean_libc_trace();
 
-void clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded_modules,
+bool clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded_modules,
                         bool unload_soinfo, uintptr_t *out_base = nullptr,
                         size_t *out_size = nullptr);
 
@@ -62,4 +62,5 @@ void send_seccomp_event_if_needed();
 
 bool trigger_zygote_hooks();
 
-std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round);
+std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round,
+                                            const char *proc_target = "self");

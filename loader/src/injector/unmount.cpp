@@ -61,6 +61,97 @@ static std::string_view get_next_token(std::string_view& str) {
     return token;
 }
 
+// Decode mountinfo octal escapes (e.g. \040 for space, \134 for backslash).
+static std::string unescape_mountinfo_path(std::string_view raw) {
+    if (raw.find('\\') == std::string_view::npos) {
+        return std::string(raw);
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();) {
+        if (raw[i] == '\\' && i + 3 < raw.size() &&
+            raw[i + 1] >= '0' && raw[i + 1] <= '3' &&
+            raw[i + 2] >= '0' && raw[i + 2] <= '7' &&
+            raw[i + 3] >= '0' && raw[i + 3] <= '7') {
+            unsigned int val = static_cast<unsigned int>(((raw[i + 1] - '0') << 6) |
+                                                         ((raw[i + 2] - '0') << 3) |
+                                                         (raw[i + 3] - '0'));
+            out.push_back(static_cast<char>(val));
+            i += 4;
+        } else {
+            out.push_back(raw[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+static std::string unescape_overlay_path(std::string_view raw) {
+    std::string decoded = unescape_mountinfo_path(raw);
+    if (decoded.find('\\') == std::string::npos) {
+        return decoded;
+    }
+    std::string out;
+    out.reserve(decoded.size());
+    for (size_t i = 0; i < decoded.size(); ++i) {
+        if (decoded[i] == '\\' && i + 1 < decoded.size()) {
+            out.push_back(decoded[++i]);
+        } else {
+            out.push_back(decoded[i]);
+        }
+    }
+    return out;
+}
+
+static bool is_adb_path(std::string_view path) {
+    return path == "/data/adb" || starts_with(path, "/data/adb/");
+}
+
+static bool is_adb_root(std::string_view root) {
+    return root == "/adb" || starts_with(root, "/adb/") || is_adb_path(root);
+}
+
+template <typename Callback>
+static bool for_each_unescaped_token(std::string_view str, char sep, Callback&& cb) {
+    size_t start = 0;
+    size_t backslashes = 0;
+    for (size_t i = 0; i < str.size(); ++i) {
+        if (str[i] == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (str[i] == sep && (backslashes % 2 == 0)) {
+            if (cb(str.substr(start, i - start))) return true;
+            start = i + 1;
+        }
+        backslashes = 0;
+    }
+    return cb(str.substr(start));
+}
+
+static bool is_adb_overlay(std::string_view fs_type, std::string_view fs_options) {
+    if (fs_type != "overlay" && fs_type != "overlayfs") {
+        return false;
+    }
+    return for_each_unescaped_token(fs_options, ',', [](std::string_view opt) {
+        size_t eq = opt.find('=');
+        if (eq == std::string_view::npos) return false;
+        std::string_view key = opt.substr(0, eq);
+        std::string_view val = opt.substr(eq + 1);
+        if (key == "lowerdir") {
+            return for_each_unescaped_token(val, ':', [](std::string_view seg) {
+                std::string path = unescape_overlay_path(seg);
+                return is_adb_path(path);
+            });
+        }
+        if (key == "lowerdir+" || key == "datadir+" || key == "upperdir" || key == "workdir") {
+            std::string path = unescape_overlay_path(val);
+            return is_adb_path(path);
+        }
+        return false;
+    });
+}
+
 std::vector<mount_info> parse_mount_info(const char* pid) {
     std::string path = "/proc/";
     path += pid;
@@ -102,8 +193,8 @@ std::vector<mount_info> parse_mount_info(const char* pid) {
         std::string_view id_sv = get_next_token(part1);
         std::string_view parent_sv = get_next_token(part1);
         std::string_view device_sv = get_next_token(part1);
-        info.root = get_next_token(part1);
-        info.target = get_next_token(part1);
+        info.root = unescape_mountinfo_path(get_next_token(part1));
+        info.target = unescape_mountinfo_path(get_next_token(part1));
         info.vfs_options = part1; // Remaining string is vfs_options
 
         // Parse integers using fast_atoi (avoids sscanf overhead)
@@ -120,7 +211,7 @@ std::vector<mount_info> parse_mount_info(const char* pid) {
 
         // 4. Parse the second part of the line.
         info.type = get_next_token(part2);
-        info.source = get_next_token(part2);
+        info.source = unescape_mountinfo_path(get_next_token(part2));
         info.fs_options = part2; // Remaining string is fs_options
 
         result.push_back(std::move(info));
@@ -130,23 +221,24 @@ std::vector<mount_info> parse_mount_info(const char* pid) {
     return result;
 }
 
-std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round) {
+std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round,
+                                            const char* proc_target) {
     std::vector<mount_info> traces;
 
-    auto mount_infos = parse_mount_info("self");
+    auto mount_infos = parse_mount_info(proc_target != nullptr ? proc_target : "self");
     if (mount_infos.empty()) {
         LOGV("mount info is empty or could not be parsed.");
         return traces;
     }
 
     std::string_view mount_source_name;
-    bool is_kernelsu = false;
+    std::string_view alt_mount_source_name;
 
     if (info_flags & PROCESS_ROOT_IS_APATCH) {
         mount_source_name = "APatch";
+        alt_mount_source_name = "kpatch";
     } else if (info_flags & PROCESS_ROOT_IS_KSU) {
         mount_source_name = "KSU";
-        is_kernelsu = true;
     } else if (info_flags & PROCESS_ROOT_IS_MAGISK) {
         mount_source_name = "magisk";
     } else {
@@ -154,23 +246,31 @@ std::vector<mount_info> check_zygote_traces(uint32_t info_flags, size_t round) {
         return traces;
     }
 
-    std::string_view kernel_su_module_source;
-    if (is_kernelsu) {
-        for (const auto& info : mount_infos) {
-            if (info.target == "/data/adb/modules" && starts_with(info.source, "/dev/block/loop")) {
-                kernel_su_module_source = info.source;
-                LOGV("detected KernelSU loop device module source: %s", info.source.c_str());
-                break;
+    std::vector<std::string_view> adb_loop_sources;
+    for (const auto& info : mount_infos) {
+        if (is_adb_path(info.target) && starts_with(info.source, "/dev/block/loop")) {
+            if (std::find(adb_loop_sources.begin(), adb_loop_sources.end(),
+                          std::string_view(info.source)) == adb_loop_sources.end()) {
+                adb_loop_sources.push_back(info.source);
+                LOGV("detected /data/adb loop device source: %s (at %s)", info.source.c_str(),
+                     info.target.c_str());
             }
         }
     }
 
     for (const auto& info : mount_infos) {
+        if (info.target == "/") continue;
+        const bool matches_adb_loop =
+            !adb_loop_sources.empty() &&
+            std::find(adb_loop_sources.begin(), adb_loop_sources.end(),
+                      std::string_view(info.source)) != adb_loop_sources.end();
         const bool should_unmount =
-            starts_with(info.root, "/adb/modules") ||
-            starts_with(info.target, "/data/adb/modules") || 
+            is_adb_path(info.target) ||
+            is_adb_root(info.root) ||
             (info.source == mount_source_name) ||
-            (!kernel_su_module_source.empty() && info.source == kernel_su_module_source);
+            (!alt_mount_source_name.empty() && info.source == alt_mount_source_name) ||
+            matches_adb_loop ||
+            is_adb_overlay(info.type, info.fs_options);
 
         if (should_unmount) {
             traces.push_back(info);

@@ -286,22 +286,25 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     UniqueFd local_lib_fd;
     UniqueFd boot_host_fd;
     UniqueFd boot_remote_fd;
+    std::string zn_proc_path;
+    std::string zn_proc_name;
 
     if (mode == TraceMode::ZN_OTHER) {
-        std::string proc_path = get_program(pid);
+        zn_proc_path = get_program(pid);
         constexpr std::string_view kDeleted = " (deleted)";
-        if (proc_path.size() > kDeleted.size() &&
-            proc_path.compare(proc_path.size() - kDeleted.size(), kDeleted.size(), kDeleted) == 0) {
-            proc_path.resize(proc_path.size() - kDeleted.size());
+        if (zn_proc_path.size() > kDeleted.size() &&
+            zn_proc_path.compare(zn_proc_path.size() - kDeleted.size(), kDeleted.size(), kDeleted) ==
+                0) {
+            zn_proc_path.resize(zn_proc_path.size() - kDeleted.size());
         }
-        const auto slash = proc_path.rfind('/');
-        const std::string proc_name =
-            (slash == std::string::npos) ? proc_path : proc_path.substr(slash + 1);
+        const auto slash = zn_proc_path.rfind('/');
+        zn_proc_name =
+            (slash == std::string::npos) ? zn_proc_path : zn_proc_path.substr(slash + 1);
 
-        zn_plan = zygiskd::GetZnFilePlan(proc_name, proc_path, 5);
+        zn_plan = zygiskd::GetZnFilePlan(zn_proc_name, zn_proc_path, 5);
         if (zn_plan.empty()) {
             LOGI("ZN_OTHER: no matching ZN modules for pid %d (%s), skipping", pid,
-                 proc_path.c_str());
+                 zn_proc_path.c_str());
             if (hooked) *hooked = false;
             return true;
         }
@@ -505,11 +508,26 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
             close_remote_fd(remote_boot_fd);
             return false;
         }
+        // Use a non-executable address inside the target main executable as the
+        // return address so bionic resolves the caller to somain's default linker
+        // namespace rather than libc.so's com_android_runtime namespace.
+        void *dlopen_return_addr = find_module_return_addr(map, zn_proc_path);
+        if (dlopen_return_addr == nullptr && !zn_proc_name.empty()) {
+            dlopen_return_addr = find_module_return_addr(map, zn_proc_name);
+        }
+        if (dlopen_return_addr == nullptr) {
+            LOGW("ZN_OTHER: failed to locate return addr in %s, falling back to libc",
+                 zn_proc_path.c_str());
+            dlopen_return_addr = libc_return_addr;
+        } else {
+            LOGV("ZN_OTHER: using target executable return addr %p (%s) for android_dlopen_ext",
+                 dlopen_return_addr, zn_proc_path.c_str());
+        }
         args = {static_cast<long>(remote_lib_name), RTLD_NOW, static_cast<long>(remote_dlext)};
         bool dlopen_ext_ok = false;
         remote_handle =
             remote_call(pid, regs, reinterpret_cast<uintptr_t>(android_dlopen_ext_fn),
-                        reinterpret_cast<uintptr_t>(libc_return_addr), args, &dlopen_ext_ok);
+                        reinterpret_cast<uintptr_t>(dlopen_return_addr), args, &dlopen_ext_ok);
         if (!dlopen_ext_ok) {
             LOGE("ZN_OTHER: android_dlopen_ext did not return cleanly in pid %d", pid);
             return false;
@@ -523,6 +541,10 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         auto dlopen_addr = find_func_addr(pid, local_map, map, "libdl.so", "dlopen");
         if (dlopen_addr == nullptr) {
             LOGE("could not find address of dlopen in the target process");
+            return false;
+        }
+        if (mode == TraceMode::INIT_AGENT && is_ptrace_abort_requested()) {
+            LOGW("abort requested for PID %d before remote dlopen", pid);
             return false;
         }
         if (init_bridge_resident && !mapped_bridge_path.empty()) {
@@ -949,6 +971,17 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
     regs.a0 = 0;
 #endif
 
+    // Before mutating target registers or signal mask, honor any pending cooperative abort.
+    if (mode == TraceMode::INIT_AGENT && is_ptrace_abort_requested()) {
+        LOGW("abort requested before mutating PID %d", pid);
+        return false;
+    }
+
+    struct RemoteMutationGuard {
+        RemoteMutationGuard() { set_remote_mutation_active(true); }
+        ~RemoteMutationGuard() { set_remote_mutation_active(false); }
+    } mutation_guard;
+
     // Defer async signals while executing remote calls so SIGCHLD or ART RT signals
     // do not interrupt dlopen() while holding bionic's g_dl_mutex.
     struct AsyncSigMaskGuard {
@@ -1007,9 +1040,15 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
 #define STOPPED_WITH(sig, event)                                                                   \
     (WIFSTOPPED(status) && WSTOPSIG(status) == (sig) && (status >> 16) == (event))
 
-static bool wait_for_process(int pid, int *status) {
+static bool wait_for_process(int pid, int *status, bool honor_abort = false) {
     while (waitpid(pid, status, __WALL) < 0) {
-        if (errno == EINTR) continue;
+        if (errno == EINTR) {
+            if (honor_abort && is_ptrace_abort_requested()) {
+                LOGW("abort requested while waiting for PID %d", pid);
+                return false;
+            }
+            continue;
+        }
         PLOGE("waitpid on PID %d", pid);
         return false;
     }
@@ -1071,7 +1110,11 @@ static bool perform_injection(int pid, TraceMode mode, bool *hooked) {
 static void arm_seccomp_events(int pid, int options) {
     if (!kernel_keeps_ptrace_message()) return;
     if (ptrace(PTRACE_SETOPTIONS, pid, 0, options | PTRACE_O_TRACESECCOMP) == -1) {
-        PLOGE("set PTRACE_O_TRACESECCOMP on pid %d", pid);
+        if (errno == EINVAL) {
+            LOGV("kernel does not support PTRACE_O_TRACESECCOMP (Linux < 3.5); skipping");
+        } else {
+            PLOGE("set PTRACE_O_TRACESECCOMP on pid %d", pid);
+        }
     }
 }
 
@@ -1109,8 +1152,17 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
 
     int options = process_started ? 0 : PTRACE_O_EXITKILL;
     if (ptrace(PTRACE_SEIZE, pid, 0, options) == -1) {
-        if (seize_errno) *seize_errno = errno;
-        return false;
+        if (options != 0 && errno == EINVAL) {
+            LOGW("PTRACE_SEIZE rejected PTRACE_O_EXITKILL (EINVAL, Linux < 3.8); retrying without it");
+            options = 0;
+            if (ptrace(PTRACE_SEIZE, pid, 0, 0) == -1) {
+                if (seize_errno) *seize_errno = errno;
+                return false;
+            }
+        } else {
+            if (seize_errno) *seize_errno = errno;
+            return false;
+        }
     }
 
     if (process_started) {
@@ -1129,7 +1181,7 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
 
     bool valid_stop = false;
     for (;;) {
-        if (!wait_for_process(pid, &status)) {
+        if (!wait_for_process(pid, &status, mode == TraceMode::INIT_AGENT)) {
             BAIL_AND_DETACH
         }
         valid_stop = process_started
@@ -1166,6 +1218,10 @@ static bool trace_with_seize(int pid, TraceMode mode, int *seize_errno, bool *ho
                 if (ptrace(PTRACE_DETACH, pid, 0, 0) == 0 && deferred) *deferred = true;
                 return false;
             }
+        }
+        if (mode == TraceMode::INIT_AGENT && is_ptrace_abort_requested()) {
+            LOGW("abort requested before injecting PID %d; detaching cleanly", pid);
+            BAIL_AND_DETACH
         }
         if (mode != TraceMode::INIT_AGENT) {
             arm_seccomp_events(pid, options);
@@ -1247,8 +1303,13 @@ static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
 
     if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) {
         int options = mode == TraceMode::SPAWN ? PTRACE_O_EXITKILL : 0;
-        if (options != 0) {
-            ptrace(PTRACE_SETOPTIONS, pid, 0, options);
+        if (options != 0 && ptrace(PTRACE_SETOPTIONS, pid, 0, options) == -1) {
+            if (errno == EINVAL) {
+                LOGW("PTRACE_SETOPTIONS rejected PTRACE_O_EXITKILL (EINVAL, Linux < 3.8); continuing without it");
+                options = 0;
+            } else {
+                PLOGE("set PTRACE_O_EXITKILL on pid %d", pid);
+            }
         }
         arm_seccomp_events(pid, options);
 

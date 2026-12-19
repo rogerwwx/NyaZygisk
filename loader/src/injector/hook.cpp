@@ -150,23 +150,43 @@ DCL_HOOK_FUNC(int, fork) {
 // Unmount stuffs in the process's private mount namespace
 DCL_HOOK_FUNC(static int, unshare, int flags) {
     int saved_errno = errno;
-    if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE)) {
+    bool fallback_clean_after_unshare = false;
+    if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE) &&
+        !(g_ctx->flags & MOUNT_NS_UPDATED)) {
+        g_ctx->flags |= MOUNT_NS_UPDATED;
         bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
                               (g_ctx->flags & DO_REVERT_UNMOUNT);
         if (!should_unmount && g_hook->zygote_unmounted_times > 0) {
             ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Root);
         }
-        // WARNING: we may miss traces (with low possibility) due to lack of unmounted times.
-        // However, checking via `check_zygote_traces` frequently is unnecessary for most users.
-        bool is_zygote_clean =
-            g_hook->zygote_unmounted_times > 0 && g_hook->zygote_traces.size() == 0;
-        if (should_unmount && !is_zygote_clean) {
-            ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean);
+        if (should_unmount) {
+            // Always switch to the daemon's cached Clean namespace BEFORE old_unshare():
+            // 1. zygiskd keeps Clean refreshed on-demand whenever PID 1 gains late root/module
+            //    mounts (e.g. LSPosed dex2oat wrappers or overlays that aborted zygote unmount),
+            //    so relying on zygote's bounded scan rounds is no longer needed.
+            // 2. Performing setns() before old_unshare(CLONE_NEWNS) lets copy_mnt_ns() assign
+            //    fresh, contiguous Mount IDs with zero post-unshare umount2() gaps and without
+            //    ever touching /proc/self/mountinfo in the app child.
+            if (!ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean)) {
+                // Emergency fallback when the daemon's Clean namespace is unavailable:
+                // detach leftover mounts in the child's private namespace after unshare().
+                fallback_clean_after_unshare = true;
+            }
         }
     }
 
     errno = saved_errno;
-    return old_unshare(flags);
+    const int ret = old_unshare(flags);
+    if (ret == 0 && fallback_clean_after_unshare) {
+        const int post_errno = errno;
+        if (ZygiskContext::clean_module_mount_traces()) {
+            // Re-clone the cleaned mount table so copy_mnt_ns() allocates fresh
+            // contiguous Mount IDs without post-unshare umount2() gaps.
+            (void) old_unshare(CLONE_NEWNS);
+        }
+        errno = post_errno;
+    }
+    return ret;
 }
 
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
@@ -209,7 +229,12 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
         // Only perform unloading on the main thread
 
         g_hook->restore_plt_hook();
-        if (modloader::HasLoadedImages() || zn::hasResidentState()) {
+        if (!g_hook->linker_trace_cleaned) {
+            // Unmapping libzygisk.so while its soinfo is still linked in the linker's
+            // solist leaves a dangling dlpi_phdr pointer, crashing dl_iterate_phdr callers.
+            LOGW("keep libzygisk.so mapped: solist entry was not dropped");
+            g_hook->should_unmap = false;
+        } else if (modloader::HasLoadedImages() || zn::hasResidentState()) {
             // Surviving custom-linker modules bind dl_iterate_phdr / dladdr / dlsym /
             // dlclose through their GOT to interpose.cpp inside libzygisk.so, and ZN
             // modules / ByteHook trampolines retain function pointers into libzygisk.so.
@@ -588,7 +613,12 @@ bool hook_entry(void *start_addr, size_t block_size) {
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
-    clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true, &reserved_base, &reserved_size);
+    g_hook->linker_trace_cleaned = clean_linker_trace(zygiskd::GetTmpPath().data(), 1, 0, true,
+                                                      &reserved_base, &reserved_size);
+    if (!g_hook->linker_trace_cleaned) {
+        LOGE("failed to drop libzygisk.so from linker solist; keeping mapping to prevent "
+             "dl_iterate_phdr crashes");
+    }
 
     // The ptracer sums only path-matched mappings, missing the anonymous .bss zeromap at
     // the top of the reservation. soinfo::size is the real figure; trust it only when the

@@ -46,16 +46,17 @@ void clean_libc_trace() {
     }
 }
 
-void clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded_modules,
+bool clean_linker_trace(const char *path, size_t loaded_modules, size_t unloaded_modules,
                         bool unload_soinfo, uintptr_t *out_base, size_t *out_size) {
     LOGV("cleaning linker trace for path %s", path);
-    Linker::dropSoPath(path, unload_soinfo, out_base, out_size);
+    const bool dropped = Linker::dropSoPath(path, unload_soinfo, out_base, out_size);
 
-    if (unload_soinfo) {
+    if (unload_soinfo && dropped) {
         Linker::resetCounters(loaded_modules, loaded_modules);
     } else {
         Linker::resetCounters(loaded_modules, unloaded_modules);
     }
+    return dropped;
 }
 
 // Reads the trimmed value of the last `key=...` line in config.prop into `out`.
@@ -615,7 +616,12 @@ void spoof_module_maps(bool clear_write_permission) {
     // unscoped /proc/self/maps rescan for "any RWX entry", which would also catch other
     // subsystems' legitimate RWX mappings that happen to exist in this process (ART's JIT
     // cache, a GPU shader compiler cache, ...) and have nothing to do with our module.
-    constexpr std::array paths{kZygiskModuleMapsPrefix, kZnModuleMapsPrefix};
+    constexpr std::array paths{
+        kZygiskModuleMapsPrefix,
+        kZnModuleMapsPrefix,
+        kZygiskModuleFallbackMapsPrefix,
+        kZnModuleFallbackMapsPrefix,
+    };
     for (const char *path : paths) {
         spoof_virtual_maps(path, /*private_only=*/true, clear_write_permission);
     }

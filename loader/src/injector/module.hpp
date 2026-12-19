@@ -250,6 +250,7 @@ enum : uint32_t {
     SERVER_FORK_AND_SPECIALIZE = (1u << 3),
     DO_REVERT_UNMOUNT = (1u << 4),
     SKIP_CLOSE_LOG_PIPE = (1u << 5),
+    MOUNT_NS_UPDATED = (1u << 6),
 };
 
 #define DCL_PRE_POST(name)                                                                         \
@@ -319,6 +320,14 @@ struct ZygiskContext {
     bool plt_hook_commit();
 
     static bool update_mount_namespace(zygiskd::MountNamespace namespace_type);
+
+    /// Fallback cleanup that drops remaining root/module mounts inside this child's newly
+    /// unshared namespace when the daemon's cached `Clean` mount namespace is unavailable.
+    ///
+    /// Reads `/proc/self/task/<tid>/mountinfo` (leaving `/proc/self/mountinfo`'s inode ctime
+    /// untouched) and applies `MS_SLAVE | MS_REC` on `/` before detaching leftover mounts so
+    /// unmounts stay strictly private to this child.
+    static bool clean_module_mount_traces();
 };
 
 std::vector<lsplt::MapInfo> scan_map_infos();
@@ -336,9 +345,11 @@ struct HookContext {
     bool should_spoof_maps = false;
     bool anonymous_memory_enabled = false;
     bool should_unmap = false;
+    bool linker_trace_cleaned = false;
     bool skip_hooking_unloader = false;
     bool unloader_hooked = false;
     bool unloader_attempted = false;
+    bool mount_ns_cached = false;
     size_t zygote_unmounted_times = 0;
     std::vector<lsplt::MapInfo> cached_map_infos = {};
     std::vector<std::tuple<dev_t, ino_t, const char *, void **>> plt_backup;
