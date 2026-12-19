@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
-        atomic::{fence, Ordering},
+        atomic::{AtomicU64, Ordering, fence},
         mpsc, Arc, Mutex, OnceLock, RwLock,
     },
     thread,
@@ -66,10 +66,10 @@ struct AppContext {
     modules: RwLock<Arc<Vec<Module>>>,
     mount_manager: Arc<MountNamespaceManager>,
     zn_companions: Mutex<HashMap<PathBuf, Arc<Mutex<Option<UnixStream>>>>>,
-    /// Write ends of cancellation pipes for active `hyos_spawner` SOCK_DGRAM companion
-    /// broker threads, keyed by canonical module path. Replacing an entry drops the old
-    /// pipe write end, waking the old thread's `poll()` so it exits cleanly.
-    zn_brokers: Mutex<HashMap<PathBuf, OwnedFd>>,
+    /// Write ends of cancellation pipes for active ZN SOCK_DGRAM companion broker threads,
+    /// keyed by per-registration broker ID so multiple targets sharing one `.so` do not
+    /// cancel each other's broker.
+    zn_brokers: Mutex<HashMap<u64, OwnedFd>>,
     zn_states: Mutex<HashMap<PathBuf, (u32, u32)>>,
     /// Companions spawned and not yet waited for. A companion is a child of a daemon
     /// that never exits, so one that exits stays a zombie until `reap_companions` runs.
@@ -135,6 +135,8 @@ static DAEMON_LOCK: OnceLock<fs::File> = OnceLock::new();
 static CONTROLLER_SOCKET: OnceLock<String> = OnceLock::new();
 static DAEMON_SOCKET_PATH: OnceLock<String> = OnceLock::new();
 static SHARED_MEMORY: OnceLock<SharedShm> = OnceLock::new();
+static NEXT_ZN_BROKER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_STAGED_LIB_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct SharedShm {
     _rw_fd: OwnedFd,
@@ -1029,28 +1031,30 @@ fn handle_register_zn_companion_broker(
     let cancel_read = unsafe { std::os::fd::FromRawFd::from_raw_fd(pipe_fds[0]) };
     let cancel_write = unsafe { std::os::fd::FromRawFd::from_raw_fd(pipe_fds[1]) };
 
+    let broker_id = NEXT_ZN_BROKER_ID.fetch_add(1, Ordering::Relaxed);
+    context
+        .zn_brokers
+        .lock()
+        .unwrap()
+        .insert(broker_id, cancel_write);
+
     let broker_ctx = Arc::clone(context);
     let broker_lib = canonical_lib.clone();
     match thread::Builder::new()
         .name("zn-broker".to_string())
         .spawn(move || {
-            run_zn_companion_broker(broker_fd, cancel_read, broker_lib, broker_ctx);
+            run_zn_companion_broker(broker_id, broker_fd, cancel_read, broker_lib, broker_ctx);
         }) {
         Ok(_) => {
-            // Replacing any previous cancel_write drops its FD, waking any superseded
-            // broker thread (e.g. after a hyos_spawner restart) so it exits cleanly.
-            context
-                .zn_brokers
-                .lock()
-                .unwrap()
-                .insert(canonical_lib.clone(), cancel_write);
             info!(
-                "Registered ZN companion broker for `{}`",
+                "Registered ZN companion broker #{} for `{}`",
+                broker_id,
                 canonical_lib.display()
             );
             stream.write_u8(1)?;
         }
         Err(e) => {
+            context.zn_brokers.lock().unwrap().remove(&broker_id);
             warn!(
                 "Failed to spawn ZN companion broker thread for `{}`: {}",
                 canonical_lib.display(),
@@ -1063,6 +1067,7 @@ fn handle_register_zn_companion_broker(
 }
 
 fn run_zn_companion_broker(
+    broker_id: u64,
     broker_fd: OwnedFd,
     cancel_read: OwnedFd,
     canonical_lib: PathBuf,
@@ -1091,7 +1096,8 @@ fn run_zn_companion_broker(
                 continue;
             }
             warn!(
-                "ZN companion broker poll failed for `{}`: {}",
+                "ZN companion broker #{} poll failed for `{}`: {}",
+                broker_id,
                 canonical_lib.display(),
                 err
             );
@@ -1100,17 +1106,9 @@ fn run_zn_companion_broker(
 
         if pfds[1].revents != 0 {
             debug!(
-                "ZN companion broker for `{}` superseded, exiting.",
+                "ZN companion broker #{} for `{}` canceled, exiting.",
+                broker_id,
                 canonical_lib.display()
-            );
-            break;
-        }
-
-        if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            warn!(
-                "ZN companion broker socket error for `{}` (revents={:#x})",
-                canonical_lib.display(),
-                pfds[0].revents
             );
             break;
         }
@@ -1132,7 +1130,8 @@ fn run_zn_companion_broker(
                 }
                 Err(e) => {
                     warn!(
-                        "ZN companion broker recv_fd failed for `{}`: {}",
+                        "ZN companion broker #{} recv_fd failed for `{}`: {}",
+                        broker_id,
                         canonical_lib.display(),
                         e
                     );
@@ -1142,7 +1141,19 @@ fn run_zn_companion_broker(
                 }
             }
         }
+
+        if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            debug!(
+                "ZN companion broker #{} peer closed/errored for `{}` (revents={:#x})",
+                broker_id,
+                canonical_lib.display(),
+                pfds[0].revents
+            );
+            break;
+        }
     }
+
+    context.zn_brokers.lock().unwrap().remove(&broker_id);
 }
 
 fn spawn_zn_companion(context: &AppContext, lib_path: &Path) -> Result<Option<UnixStream>> {
@@ -1239,7 +1250,16 @@ fn set_system_file_xattr(path: &Path) {
     }
 }
 
-fn create_staged_library_fd(so_path: &Path, slot_idx: usize) -> Result<OwnedFd> {
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn create_staged_library_fd(so_path: &Path) -> Result<OwnedFd> {
     let tmp = TMP_PATH
         .get()
         .ok_or_else(|| anyhow::anyhow!("TMP_PATH not initialized"))?;
@@ -1254,15 +1274,26 @@ fn create_staged_library_fd(so_path: &Path, slot_idx: usize) -> Result<OwnedFd> 
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("module.so");
-    let dst = dir.join(format!("{}_{}", slot_idx, file_name));
-    let staging = dir.join(format!("{}_{}.new", slot_idx, file_name));
+    // Key the destination by a hash of the canonical source path so distinct modules sharing
+    // a basename never collide, and use a monotonic suffix on the staging file so concurrent
+    // GetZnFilePlan workers never race on the same `.new` temporary file.
+    let path_hash = fnv1a_64(so_path.as_os_str().as_encoded_bytes());
+    let seq = NEXT_STAGED_LIB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dst = dir.join(format!("{:016x}_{}", path_hash, file_name));
+    let staging = dir.join(format!("{:016x}_{}.new.{}", path_hash, file_name, seq));
 
-    fs::copy(so_path, &staging)?;
+    if let Err(e) = fs::copy(so_path, &staging) {
+        let _ = fs::remove_file(&staging);
+        return Err(e.into());
+    }
     if let Ok(c_staging) = CString::new(staging.to_string_lossy().as_bytes()) {
         unsafe { libc::chmod(c_staging.as_ptr(), 0o644) };
     }
     set_system_file_xattr(&staging);
-    fs::rename(&staging, &dst)?;
+    if let Err(e) = fs::rename(&staging, &dst) {
+        let _ = fs::remove_file(&staging);
+        return Err(e.into());
+    }
     // Re-apply context after rename for filesystems that evaluate parent rules on link/rename.
     set_system_file_xattr(&dst);
 
@@ -1282,7 +1313,6 @@ fn scan_zn_modules_for_target(
         process_path,
     );
     let mut seen_libs = std::collections::HashSet::new();
-    let mut staged_idx = 0usize;
 
     for spec in specs {
         let canonical_lib = spec.canonical_lib;
@@ -1304,9 +1334,7 @@ fn scan_zn_modules_for_target(
         let fd_res = if use_memfd {
             create_library_fd(&canonical_lib, ZN_MODULE_MEMFD_NAME)
         } else {
-            let idx = staged_idx;
-            staged_idx += 1;
-            create_staged_library_fd(&canonical_lib, idx)
+            create_staged_library_fd(&canonical_lib)
         };
 
         match fd_res {

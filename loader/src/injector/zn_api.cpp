@@ -442,7 +442,11 @@ const ZygiskNextRuntime kHyosRuntime = {
 // in the current process, which also covers the app processes it forks.
 bool hyosSpawnerMapped() {
     for (const auto& m : parseMaps("self")) {
-        if (m.path == "/system_ext/bin/hyos_spawner" || m.path.ends_with("/hyos_spawner")) {
+        std::string_view p(m.path);
+        if (p.ends_with(" (deleted)")) {
+            p.remove_suffix(10);
+        }
+        if (p == "/system_ext/bin/hyos_spawner" || p.ends_with("/hyos_spawner")) {
             return true;
         }
     }

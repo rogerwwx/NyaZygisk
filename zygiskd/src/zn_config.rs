@@ -10,6 +10,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(test))]
+macro_rules! zn_warn {
+    ($($arg:tt)*) => {
+        log::warn!($($arg)*)
+    };
+}
+
+#[cfg(test)]
+macro_rules! zn_warn {
+    ($($arg:tt)*) => {{
+        let _ = format_args!($($arg)*);
+    }};
+}
+
 /// One `name=`/`path=` scope filter of a `zn_modules.txt` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZnFilter {
@@ -60,7 +74,16 @@ fn strip_comment_and_cr(line: &str) -> &str {
 fn is_skipped_init_target(val: &str) -> bool {
     matches!(
         val,
-        "zygote" | "zygote64" | "zygote32" | "init" | "/system/bin/init" | "/init"
+        "zygote"
+            | "zygote64"
+            | "zygote32"
+            | "zygote_secondary"
+            | "init"
+            | "/system/bin/init"
+            | "/init"
+            | "/system/bin/app_process"
+            | "/system/bin/app_process32"
+            | "/system/bin/app_process64"
     )
 }
 
@@ -90,6 +113,12 @@ pub fn parse_zn_line(line: &str, module_id: &str) -> Result<ZnLine, &'static str
     let Some(lib_token) = tokens.pop() else {
         return Err("missing library path");
     };
+    if lib_token == "companion"
+        || lib_token.starts_with("name=")
+        || lib_token.starts_with("path=")
+    {
+        return Err("missing library path");
+    }
     let lib_subpath = expand_module_id(lib_token, module_id);
 
     let mut filters = Vec::new();
@@ -158,7 +187,7 @@ fn parse_zn_file(zn_file: &Path, module_id: &str) -> Vec<ZnLine> {
         }
         match parse_zn_line(line, module_id) {
             Ok(parsed) => lines.push(parsed),
-            Err(reason) => log::warn!(
+            Err(reason) => zn_warn!(
                 "ZN: skipping invalid line in {}: '{}' ({})",
                 zn_file.display(),
                 line.trim(),
@@ -227,10 +256,14 @@ fn filter_matches(
     canon_proc: Option<&PathBuf>,
 ) -> bool {
     if !filter.is_path {
-        if matches!(filter.raw.as_str(), "zygote" | "zygote64" | "zygote32") {
-            process_name.contains("zygote") || process_name.contains("app_process")
-        } else {
-            process_name == filter.raw
+        match filter.raw.as_str() {
+            "zygote" => process_name.contains("zygote") || process_name.contains("app_process"),
+            "zygote64" => matches!(process_name, "zygote64" | "app_process64" | "app_process"),
+            "zygote32" | "zygote_secondary" => matches!(
+                process_name,
+                "zygote32" | "zygote_secondary" | "app_process32" | "app_process"
+            ),
+            _ => process_name == filter.raw,
         }
     } else {
         process_path == filter.raw
@@ -273,7 +306,7 @@ pub fn scan_matching_zn_specs_in(
 
             let candidate = resolve_lib(&parsed.lib_subpath, &mod_dir);
             let Ok(canonical_lib) = fs::canonicalize(&candidate) else {
-                log::warn!(
+                zn_warn!(
                     "ZN: module lib `{}` does not exist (from {})",
                     candidate.display(),
                     zn_file.display()
@@ -281,7 +314,7 @@ pub fn scan_matching_zn_specs_in(
                 continue;
             };
             if !canonical_lib.starts_with(&canonical_mod) || canonical_lib == canonical_mod {
-                log::warn!(
+                zn_warn!(
                     "ZN module lib `{}` is outside module dir `{}`",
                     canonical_lib.display(),
                     canonical_mod.display()
@@ -580,7 +613,19 @@ mod tests {
     fn parse_line_rejects_malformed_input() {
         assert_eq!(
             parse_zn_line("name=adbd", "m"),
-            Err("missing scope filter")
+            Err("missing library path")
+        );
+        assert_eq!(
+            parse_zn_line("name=a companion companion", "m"),
+            Err("missing library path")
+        );
+        assert_eq!(
+            parse_zn_line("name=a name=b", "m"),
+            Err("missing library path")
+        );
+        assert_eq!(
+            parse_zn_line("name=a path=/system/bin/adbd", "m"),
+            Err("missing library path")
         );
         assert_eq!(parse_zn_line("lib/x.so", "m"), Err("missing scope filter"));
         assert_eq!(
@@ -617,6 +662,30 @@ mod tests {
                 companion: true
             })
         );
+    }
+
+    #[test]
+    fn zygote_filters_respect_abi_variants() {
+        let f64 = ZnFilter {
+            is_path: false,
+            raw: "zygote64".to_string(),
+        };
+        assert!(filter_matches(&f64, "app_process64", "/system/bin/app_process64", None));
+        assert!(filter_matches(&f64, "zygote64", "/system/bin/app_process64", None));
+        assert!(!filter_matches(&f64, "app_process32", "/system/bin/app_process32", None));
+
+        for name in ["zygote32", "zygote_secondary"] {
+            let f32 = ZnFilter {
+                is_path: false,
+                raw: name.to_string(),
+            };
+            assert!(filter_matches(&f32, "app_process32", "/system/bin/app_process32", None));
+            assert!(filter_matches(&f32, "zygote_secondary", "/system/bin/app_process32", None));
+            assert!(!filter_matches(&f32, "app_process64", "/system/bin/app_process64", None));
+        }
+
+        assert!(is_skipped_init_target("zygote_secondary"));
+        assert!(is_skipped_init_target("/system/bin/app_process64"));
     }
 
     #[test]
