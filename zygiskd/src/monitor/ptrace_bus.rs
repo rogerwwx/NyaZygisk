@@ -155,18 +155,20 @@ pub struct PtraceBus {
     pub aux_injectors: BTreeSet<i32>,
     pub candidates: BTreeSet<i32>,
     pub stub_processes: BTreeSet<i32>,
+    work_dir: PathBuf,
     deadlines: BTreeMap<i32, Instant>,
     detaching: BTreeSet<i32>,
 }
 
 impl PtraceBus {
-    pub fn new() -> Self {
+    pub fn new(work_dir: PathBuf) -> Self {
         Self {
             init_injector: None,
             zygote_injectors: BTreeMap::new(),
             aux_injectors: BTreeSet::new(),
             candidates: BTreeSet::new(),
             stub_processes: BTreeSet::new(),
+            work_dir,
             deadlines: BTreeMap::new(),
             detaching: BTreeSet::new(),
         }
@@ -656,7 +658,7 @@ impl PtraceBus {
 
             if is_hyos_spawner || is_artd || is_zn_other {
                 let mode = is_zn_other.then_some("--zn-other");
-                match spawn_tracer_process(&tracer_path, pid, mode, false) {
+                match spawn_tracer_process(&tracer_path, &self.work_dir, pid, mode, false) {
                     Ok(child_pid) => {
                         self.aux_injectors.insert(child_pid);
                     }
@@ -669,7 +671,7 @@ impl PtraceBus {
                     }
                 }
             } else {
-                match spawn_tracer_process(&tracer_path, pid, Some("--spawn"), false) {
+                match spawn_tracer_process(&tracer_path, &self.work_dir, pid, Some("--spawn"), false) {
                     Ok(child_pid) => {
                         self.zygote_injectors.insert(child_pid, pid);
                         abi.begin_injection(pid);

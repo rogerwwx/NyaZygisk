@@ -101,7 +101,7 @@ Use the `release` build for daily use. The `debug` build has verbose logging and
 
 ## Known Limitations
 
-* **ZN module injection targets:** Zygisk Next and ZNNext can inject ZN modules into any init-spawned process declared with `path=` / `name=` in `zn_modules.txt`. This fork intercepts Zygote, `hyos_spawner`, and the 64-bit ART daemon (`artd`, including versioned ART APEX paths). ZN modules targeting other system daemons will not be loaded.
+* **ZN module injection targets:** ZN modules declared with `path=` / `name=` in `zn_modules.txt` are injected into 64-bit, dynamically linked init-spawned processes that start after the init bridge is installed. A line is `<filter>... [companion] <library> [companion]`, where every filter is `name=<process>` or `path=<executable>`, `$moduleId` / `${moduleId}` expand to the module directory name, and the library must resolve inside the module directory. Statically linked executables, 32-bit targets and services wrapped in shell scripts (the exec'ing child is no longer a direct child of `init`) are not intercepted.
 
 ## The DenyList Explained
 

@@ -438,34 +438,45 @@ const ZygiskNextRuntime kHyosRuntime = {
     .registerModule = api_hyos_registerModule,
 };
 
+// Official Zygisk Next exposes the runtime whenever /system_ext/bin/hyos_spawner is mapped
+// in the current process, which also covers the app processes it forks.
+bool hyosSpawnerMapped() {
+    for (const auto& m : parseMaps("self")) {
+        if (m.path == "/system_ext/bin/hyos_spawner" || m.path.ends_with("/hyos_spawner")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const ZygiskNextRuntime* api_getRuntime() {
-    return g_hyos_runtime ? &kHyosRuntime : nullptr;
+    return (g_hyos_runtime || hyosSpawnerMapped()) ? &kHyosRuntime : nullptr;
 }
 
-const ZygiskNextRuntime* api_getRuntimeUnavailable() {
-    LOGW("ZN: Runtime API (HyperOS) not enabled");
-    return nullptr;
-}
+// Per-version API tables. Slots that a version does not provide stay null, matching
+// official Zygisk Next: v1 only has the three hook entries, v2 adds the symbol
+// resolver, v3 adds connectCompanion, v4 adds getRuntime.
+const ZygiskNextAPI kApiV1 = {
+    api_pltHook, api_inlineHook, api_inlineUnhook,
+    nullptr,     nullptr,        nullptr,
+    nullptr,     nullptr,
+    nullptr,     nullptr,
+};
 
-// Stubs for API < 2
-struct ZnSymbolResolver* api_symbolResolverUnavailable(const char*, void*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-    return nullptr;
-}
-void api_freeSymbolResolverUnavailable(struct ZnSymbolResolver*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-}
-void* api_getBaseAddressUnavailable(struct ZnSymbolResolver*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-    return nullptr;
-}
-void* api_symbolLookupUnavailable(struct ZnSymbolResolver*, const char*, bool, size_t*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-    return nullptr;
-}
-void api_forEachSymbolsUnavailable(struct ZnSymbolResolver*, bool (*)(const char*, void*, size_t, void*), void*) {
-    LOGE("Symbol Resolver API requires module API version >= 2");
-}
+const ZygiskNextAPI kApiV2 = {
+    api_pltHook,           api_inlineHook,   api_inlineUnhook,
+    api_newSymbolResolver, api_freeSymbolResolver, api_getBaseAddress,
+    api_symbolLookup,      api_forEachSymbols,
+    nullptr,               nullptr,
+};
+
+const ZygiskNextAPI kApiV3 = {
+    api_pltHook,           api_inlineHook,   api_inlineUnhook,
+    api_newSymbolResolver, api_freeSymbolResolver, api_getBaseAddress,
+    api_symbolLookup,      api_forEachSymbols,
+    api_connectCompanion,
+    nullptr,
+};
 
 const ZygiskNextAPI kApiV4 = {
     api_pltHook,           api_inlineHook,   api_inlineUnhook,
@@ -475,29 +486,13 @@ const ZygiskNextAPI kApiV4 = {
     api_getRuntime,
 };
 
-const ZygiskNextAPI kApiFull = {
-    api_pltHook,           api_inlineHook,   api_inlineUnhook,
-    api_newSymbolResolver, api_freeSymbolResolver, api_getBaseAddress,
-    api_symbolLookup,      api_forEachSymbols,
-    api_connectCompanion,
-    api_getRuntimeUnavailable,
-};
-
-const ZygiskNextAPI kApiNoSymbolResolver = {
-    api_pltHook,                   api_inlineHook,             api_inlineUnhook,
-    api_symbolResolverUnavailable, api_freeSymbolResolverUnavailable,
-    api_getBaseAddressUnavailable, api_symbolLookupUnavailable,
-    api_forEachSymbolsUnavailable,
-    api_connectCompanion,
-    api_getRuntimeUnavailable,
-};
-
 }  // namespace
 
 const ZygiskNextAPI* getApiForVersion(int target_api_version) {
     if (target_api_version >= 4) return &kApiV4;
-    if (target_api_version >= 2) return &kApiFull;
-    return &kApiNoSymbolResolver;
+    if (target_api_version == 3) return &kApiV3;
+    if (target_api_version == 2) return &kApiV2;
+    return &kApiV1;
 }
 
 void initHookEngine() {

@@ -78,6 +78,34 @@ std::string read_proc_selinux_ctx(pid_t pid) {
     return std::string(buf, static_cast<size_t>(n));
 }
 
+// Only dynamically linked executables consume AT_ENTRY from the auxv. A static
+// executable jumps straight to its real entry, so the breakpoint written by
+// inject_before_start() would never fire and the tracer would wait forever.
+bool has_dynamic_interpreter(pid_t pid) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/exe";
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    bool found = false;
+    ElfW(Ehdr) ehdr{};
+    if (pread(fd, &ehdr, sizeof(ehdr), 0) == static_cast<ssize_t>(sizeof(ehdr)) &&
+        memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
+        ehdr.e_phentsize == sizeof(ElfW(Phdr)) && ehdr.e_phnum > 0 && ehdr.e_phnum < 128) {
+        std::vector<ElfW(Phdr)> phdrs(ehdr.e_phnum);
+        if (pread(fd, phdrs.data(), sizeof(ElfW(Phdr)) * phdrs.size(), ehdr.e_phoff) ==
+            static_cast<ssize_t>(sizeof(ElfW(Phdr)) * phdrs.size())) {
+            for (const auto &ph : phdrs) {
+                if (ph.p_type == PT_INTERP) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    close(fd);
+    return found;
+}
+
 bool set_thread_sockcreate(const char *ctx) {
     const char *val = (ctx && ctx[0] != '\0') ? ctx : "\n";
     const size_t len = (ctx && ctx[0] != '\0') ? strlen(ctx) : 1;
@@ -639,7 +667,11 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
         std::thread boot_thread([&]() {
             const int bfd = boot_host_fd.get();
             const uint8_t hdr[3] = {anon_mem, custom_linker, plt_engine};
+            // The target never runs zygiskd::Init() on this path, so hand it the work
+            // directory it should use for the daemon socket.
+            const std::string workdir = zygiskd::GetTmpPath();
             if (socket_utils::xwrite(bfd, hdr, sizeof(hdr)) != sizeof(hdr) ||
+                !socket_utils::write_string(bfd, workdir) ||
                 !socket_utils::write_usize(bfd, zn_plan.size())) {
                 return;
             }
@@ -733,6 +765,12 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
 
 bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
     LOGI("starting early library injection for PID: %d, library: %s", pid, lib_path);
+
+    if (!has_dynamic_interpreter(pid)) {
+        LOGE("PID %d is a static executable; entry breakpoint cannot work, skipping", pid);
+        if (hooked) *hooked = false;
+        return false;
+    }
 
     struct user_regs_struct regs{}, backup{};
     auto map = MapInfo::Scan(std::to_string(pid));

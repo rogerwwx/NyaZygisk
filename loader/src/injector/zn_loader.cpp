@@ -209,6 +209,14 @@ bool loadModulesFromBootstrapFd(int boot_fd) {
     set_config_overrides(anon_mem, custom_linker, engine == zn::hook::PltEngine::kLsplt);
     zn::hook::setPltEngine(engine);
 
+    // ZN_OTHER returns from entry() before zygiskd::Init(), so the daemon work directory
+    // travels in the bootstrap stream; without it the companion fallback would connect to
+    // the compile-time default socket path.
+    const std::string workdir = socket_utils::read_string(boot_fd);
+    if (!workdir.empty()) {
+        zygiskd::Init(workdir.c_str());
+    }
+
     size_t count = socket_utils::read_usize(boot_fd);
     if (count == 0 || count > 256) {
         LOGW("ZN bootstrap: invalid/empty module count %zu", count);

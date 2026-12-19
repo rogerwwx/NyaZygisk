@@ -10,6 +10,33 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// One `name=`/`path=` scope filter of a `zn_modules.txt` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZnFilter {
+    pub is_path: bool,
+    pub raw: String,
+}
+
+impl ZnFilter {
+    /// Renders the filter back to its `name=`/`path=` token form.
+    pub fn token(&self) -> String {
+        if self.is_path {
+            format!("path={}", self.raw)
+        } else {
+            format!("name={}", self.raw)
+        }
+    }
+}
+
+/// A parsed non-empty `zn_modules.txt` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZnLine {
+    pub filters: Vec<ZnFilter>,
+    /// Library subpath with `$moduleId`/`${moduleId}` already expanded.
+    pub lib_subpath: String,
+    pub companion: bool,
+}
+
 /// Parsed target rule for non-Zygote/non-`init` native service interception.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZnTargetRule {
@@ -37,6 +64,65 @@ fn is_skipped_init_target(val: &str) -> bool {
     )
 }
 
+/// Expands the `$moduleId`/`${moduleId}` placeholders with the module directory name.
+fn expand_module_id(value: &str, module_id: &str) -> String {
+    if !value.contains('$') {
+        return value.to_string();
+    }
+    value
+        .replace("${moduleId}", module_id)
+        .replace("$moduleId", module_id)
+}
+
+/// Parses a single `zn_modules.txt` line.
+///
+/// Accepted grammar (superset of the official template and the YukiSU documentation):
+/// `<filter>... [companion] <library> [companion]`, where every filter is
+/// `name=<process name>` or `path=<executable path>`, the library is the last token and
+/// `companion` may appear on either side of it. `#` starts a comment.
+pub fn parse_zn_line(line: &str, module_id: &str) -> Result<ZnLine, &'static str> {
+    let mut tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut companion = false;
+    if tokens.last().copied() == Some("companion") {
+        companion = true;
+        tokens.pop();
+    }
+    let Some(lib_token) = tokens.pop() else {
+        return Err("missing library path");
+    };
+    let lib_subpath = expand_module_id(lib_token, module_id);
+
+    let mut filters = Vec::new();
+    for token in tokens {
+        if token == "companion" {
+            companion = true;
+            continue;
+        }
+        let (is_path, value) = if let Some(v) = token.strip_prefix("name=") {
+            (false, v)
+        } else if let Some(v) = token.strip_prefix("path=") {
+            (true, v)
+        } else {
+            return Err("invalid filter type, should be path either name");
+        };
+        if value.is_empty() {
+            return Err("empty filter");
+        }
+        filters.push(ZnFilter {
+            is_path,
+            raw: expand_module_id(value, module_id),
+        });
+    }
+    if filters.is_empty() {
+        return Err("missing scope filter");
+    }
+    Ok(ZnLine {
+        filters,
+        lib_subpath,
+        companion,
+    })
+}
+
 fn iter_active_module_dirs(modules_dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(dir) = fs::read_dir(modules_dir) else {
         return Vec::new();
@@ -59,64 +145,72 @@ fn iter_active_module_dirs(modules_dir: &Path) -> Vec<(String, PathBuf)> {
     active
 }
 
-/// Summarizes a module's `zn_modules.txt` (`(targets, has_companion)`) for status reporting.
-pub fn summarize_module_zn_config(zn_file: &Path) -> Option<(Vec<String>, bool)> {
-    let content = fs::read_to_string(zn_file).ok()?;
-    let mut targets = Vec::new();
-    let mut has_companion = false;
+/// Parses every non-empty line of `zn_file`, logging and skipping malformed lines.
+fn parse_zn_file(zn_file: &Path, module_id: &str) -> Vec<ZnLine> {
+    let Ok(content) = fs::read_to_string(zn_file) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
     for raw_line in content.lines() {
         let line = strip_comment_and_cr(raw_line);
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 2 {
+        if line.trim().is_empty() {
             continue;
         }
-        if let Some(&first) = tokens.first() {
-            targets.push(first.to_string());
-        }
-        let middle = tokens
-            .get(1..tokens.len().saturating_sub(1))
-            .unwrap_or(&[]);
-        if middle.contains(&"companion") {
-            has_companion = true;
+        match parse_zn_line(line, module_id) {
+            Ok(parsed) => lines.push(parsed),
+            Err(reason) => log::warn!(
+                "ZN: skipping invalid line in {}: '{}' ({})",
+                zn_file.display(),
+                line.trim(),
+                reason
+            ),
         }
     }
-    Some((targets, has_companion))
+    lines
+}
+
+/// Resolves a parsed library subpath against the module directory.
+fn resolve_lib(lib_subpath: &str, mod_dir: &Path) -> PathBuf {
+    if lib_subpath.starts_with('/') {
+        PathBuf::from(lib_subpath)
+    } else {
+        mod_dir.join(lib_subpath)
+    }
+}
+
+/// Summarizes a module's `zn_modules.txt` (`(filters, has_companion)`) for status reporting.
+pub fn summarize_module_zn_config(zn_file: &Path) -> Option<(Vec<String>, bool)> {
+    let module_id = zn_file
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut filters = Vec::new();
+    let mut has_companion = false;
+    for line in parse_zn_file(zn_file, &module_id) {
+        for filter in &line.filters {
+            filters.push(filter.token());
+        }
+        has_companion |= line.companion;
+    }
+    Some((filters, has_companion))
 }
 
 /// Verifies that `canonical_lib` is an active ZN module declared with `companion` under `modules_dir`.
 pub fn is_allowed_zn_companion_in(modules_dir: &Path, canonical_lib: &Path) -> bool {
-    for (_name, mod_dir) in iter_active_module_dirs(modules_dir) {
+    for (module_id, mod_dir) in iter_active_module_dirs(modules_dir) {
         let zn_file = mod_dir.join("zn_modules.txt");
-        let Ok(content) = fs::read_to_string(&zn_file) else {
-            continue;
-        };
         let Ok(canonical_mod) = fs::canonicalize(&mod_dir) else {
             continue;
         };
         if !canonical_lib.starts_with(&canonical_mod) || canonical_lib == canonical_mod {
             continue;
         }
-        for raw_line in content.lines() {
-            let line = strip_comment_and_cr(raw_line);
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if tokens.len() < 3 {
+        for line in parse_zn_file(&zn_file, &module_id) {
+            if !line.companion {
                 continue;
             }
-            let middle = tokens
-                .get(1..tokens.len().saturating_sub(1))
-                .unwrap_or(&[]);
-            if !middle.contains(&"companion") {
-                continue;
-            }
-            let Some(&lib_subpath) = tokens.last() else {
-                continue;
-            };
-            let candidate = if lib_subpath.starts_with('/') {
-                PathBuf::from(lib_subpath)
-            } else {
-                mod_dir.join(lib_subpath)
-            };
-            if let Ok(resolved) = fs::canonicalize(&candidate)
+            if let Ok(resolved) = fs::canonicalize(resolve_lib(&line.lib_subpath, &mod_dir))
                 && resolved == canonical_lib
             {
                 return true;
@@ -124,6 +218,29 @@ pub fn is_allowed_zn_companion_in(modules_dir: &Path, canonical_lib: &Path) -> b
         }
     }
     false
+}
+
+fn filter_matches(
+    filter: &ZnFilter,
+    process_name: &str,
+    process_path: &str,
+    canon_proc: Option<&PathBuf>,
+) -> bool {
+    if !filter.is_path {
+        if matches!(filter.raw.as_str(), "zygote" | "zygote64" | "zygote32") {
+            process_name.contains("zygote") || process_name.contains("app_process")
+        } else {
+            process_name == filter.raw
+        }
+    } else {
+        process_path == filter.raw
+            || fs::canonicalize(&filter.raw)
+                .ok()
+                .is_some_and(|canon_target| {
+                    canon_target.to_string_lossy() == process_path
+                        || canon_proc == Some(&canon_target)
+                })
+    }
 }
 
 /// Scans `modules_dir/*/zn_modules.txt` for ZN module libraries matching `(process_name, process_path)`.
@@ -139,58 +256,28 @@ pub fn scan_matching_zn_specs_in(
     };
     let mut specs = Vec::new();
 
-    for (_name, mod_dir) in iter_active_module_dirs(modules_dir) {
+    for (module_id, mod_dir) in iter_active_module_dirs(modules_dir) {
         let zn_file = mod_dir.join("zn_modules.txt");
-        let Ok(content) = fs::read_to_string(&zn_file) else {
-            continue;
-        };
         let Ok(canonical_mod) = fs::canonicalize(&mod_dir) else {
             continue;
         };
 
-        for raw_line in content.lines() {
-            let line = strip_comment_and_cr(raw_line);
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if tokens.len() < 2 {
-                continue;
-            }
-            let Some(&first) = tokens.first() else {
-                continue;
-            };
-            let Some(&lib_subpath) = tokens.last() else {
-                continue;
-            };
-            let target_matches = if let Some(target_name) = first.strip_prefix("name=") {
-                if matches!(target_name, "zygote" | "zygote64" | "zygote32") {
-                    process_name.contains("zygote") || process_name.contains("app_process")
-                } else {
-                    process_name == target_name
-                }
-            } else if let Some(target_path) = first.strip_prefix("path=") {
-                process_path == target_path
-                    || fs::canonicalize(target_path)
-                        .ok()
-                        .is_some_and(|canon_target| {
-                            canon_target.to_string_lossy() == process_path
-                                || canon_proc.as_ref() == Some(&canon_target)
-                        })
-            } else {
-                false
-            };
-            if !target_matches {
+        for parsed in parse_zn_file(&zn_file, &module_id) {
+            if !parsed
+                .filters
+                .iter()
+                .any(|f| filter_matches(f, process_name, process_path, canon_proc.as_ref()))
+            {
                 continue;
             }
 
-            let middle = tokens
-                .get(1..tokens.len().saturating_sub(1))
-                .unwrap_or(&[]);
-            let companion = middle.contains(&"companion");
-            let candidate = if lib_subpath.starts_with('/') {
-                PathBuf::from(lib_subpath)
-            } else {
-                mod_dir.join(lib_subpath)
-            };
+            let candidate = resolve_lib(&parsed.lib_subpath, &mod_dir);
             let Ok(canonical_lib) = fs::canonicalize(&candidate) else {
+                log::warn!(
+                    "ZN: module lib `{}` does not exist (from {})",
+                    candidate.display(),
+                    zn_file.display()
+                );
                 continue;
             };
             if !canonical_lib.starts_with(&canonical_mod) || canonical_lib == canonical_mod {
@@ -203,12 +290,25 @@ pub fn scan_matching_zn_specs_in(
             }
             specs.push(ResolvedZnModuleSpec {
                 canonical_lib,
-                companion,
+                companion: parsed.companion,
             });
         }
     }
 
-    specs
+    // One library may be declared on several lines for the same target; keep a single
+    // entry and let the companion flag win if any declaration requested it.
+    let mut merged: Vec<ResolvedZnModuleSpec> = Vec::new();
+    for spec in specs {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|s| s.canonical_lib == spec.canonical_lib)
+        {
+            existing.companion |= spec.companion;
+        } else {
+            merged.push(spec);
+        }
+    }
+    merged
 }
 
 /// Scans `modules_dir/*/zn_modules.txt` for non-Zygote/non-`init` target rules and formats `init_targets`.
@@ -225,51 +325,35 @@ pub fn collect_init_targets_in(modules_dir: &Path) -> (Vec<ZnTargetRule>, String
         }
     };
 
-    for (_name, mod_dir) in iter_active_module_dirs(modules_dir) {
+    for (module_id, mod_dir) in iter_active_module_dirs(modules_dir) {
         let zn_file = mod_dir.join("zn_modules.txt");
-        let Ok(content) = fs::read_to_string(&zn_file) else {
-            continue;
-        };
-        for raw_line in content.lines() {
-            let line = strip_comment_and_cr(raw_line);
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if tokens.len() < 2 {
-                continue;
-            }
-            let candidate_tokens = tokens
-                .get(..tokens.len().saturating_sub(1))
-                .unwrap_or(&[]);
-            for &tok in candidate_tokens {
-                let (is_path, val) = if let Some(v) = tok.strip_prefix("name=") {
-                    (false, v)
-                } else if let Some(v) = tok.strip_prefix("path=") {
-                    (true, v)
-                } else {
-                    continue;
-                };
-                if val.is_empty() || is_skipped_init_target(val) {
+        for parsed in parse_zn_file(&zn_file, &module_id) {
+            for filter in &parsed.filters {
+                if is_skipped_init_target(&filter.raw) {
                     continue;
                 }
-                let raw = val.to_string();
-                let canonical = if is_path {
-                    let c = fs::canonicalize(&raw).ok();
-                    append_line(format!("path={raw}"));
-                    if let Some(ref cp) = c {
+                if filter.is_path {
+                    append_line(format!("path={}", filter.raw));
+                    let canonical = fs::canonicalize(&filter.raw).ok();
+                    if let Some(ref cp) = canonical {
                         let cp_str = cp.to_string_lossy();
-                        if cp_str != raw {
+                        if cp_str != filter.raw {
                             append_line(format!("path={cp_str}"));
                         }
                     }
-                    c
+                    rules.push(ZnTargetRule {
+                        is_path: true,
+                        raw: filter.raw.clone(),
+                        canonical,
+                    });
                 } else {
-                    append_line(format!("name={raw}"));
-                    None
-                };
-                rules.push(ZnTargetRule {
-                    is_path,
-                    raw,
-                    canonical,
-                });
+                    append_line(format!("name={}", filter.raw));
+                    rules.push(ZnTargetRule {
+                        is_path: false,
+                        raw: filter.raw.clone(),
+                        canonical: None,
+                    });
+                }
             }
         }
     }
@@ -374,8 +458,8 @@ mod tests {
             m1.join("zn_modules.txt"),
             format!(
                 "# comment line\r\n\
-                 name=zygote64 zygisk/z.so\r\n\
-                 name=init zygisk/bad.so\r\n\
+                 name=zygote64 zygisk/z.so\n\
+                 name=init zygisk/bad.so\n\
                  name=vendor.foo-service companion lib64/foo.so # inline comment\r\n\
                  path={} companion lib64/artd_hook.so\r\n",
                 artd_link_path.display()
@@ -416,6 +500,123 @@ mod tests {
         assert!(specs[0].companion);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_companion_suffix_module_id_and_multi_filter_lines() {
+        let root = std::env::temp_dir().join(format!("nya_zn_cfg_test2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("modules");
+
+        // YukiSU documented order: companion after the library path, plus a ${moduleId} placeholder.
+        let m1 = mods.join("mod_suffix");
+        fs::create_dir_all(m1.join("lib")).unwrap();
+        fs::write(m1.join("lib/libmod_suffix.so"), b"\x7FELF").unwrap();
+        fs::write(
+            m1.join("zn_modules.txt"),
+            "name=adbd lib/lib${moduleId}.so companion\n",
+        )
+        .unwrap();
+
+        // Several scope filters for the same library.
+        let m2 = mods.join("mod_multi");
+        fs::create_dir_all(m2.join("lib64")).unwrap();
+        fs::write(m2.join("lib64/hook.so"), b"\x7FELF").unwrap();
+        fs::write(
+            m2.join("zn_modules.txt"),
+            "name=logd path=/system/bin/logd lib64/hook.so\n",
+        )
+        .unwrap();
+
+        // Unknown tokens must not be mistaken for a library path.
+        let m3 = mods.join("mod_bad");
+        fs::create_dir_all(m3.join("lib")).unwrap();
+        fs::write(m3.join("lib/x.so"), b"\x7FELF").unwrap();
+        fs::write(
+            m3.join("zn_modules.txt"),
+            "name=adbd bogus lib/x.so\ncompanion\nname= lib/y.so\n",
+        )
+        .unwrap();
+
+        let suffix_lib = fs::canonicalize(m1.join("lib/libmod_suffix.so")).unwrap();
+        let specs = scan_matching_zn_specs_in(&mods, "adbd", "/system/bin/adbd");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].canonical_lib, suffix_lib);
+        assert!(specs[0].companion);
+        assert!(is_allowed_zn_companion_in(&mods, &suffix_lib));
+
+        let logd_specs = scan_matching_zn_specs_in(&mods, "logd", "/system/bin/logd");
+        assert_eq!(logd_specs.len(), 1);
+        assert!(!logd_specs[0].companion);
+        let bad_specs = scan_matching_zn_specs_in(&mods, "adbd", "/system/bin/adbd");
+        assert_eq!(bad_specs.len(), 1, "invalid lines must not produce specs");
+
+        let (rules, blob) = collect_init_targets_in(&mods);
+        assert!(rules.iter().any(|r| !r.is_path && r.raw == "adbd"));
+        assert!(rules.iter().any(|r| !r.is_path && r.raw == "logd"));
+        assert!(rules.iter().any(|r| r.is_path && r.raw == "/system/bin/logd"));
+        assert!(!blob.contains("bogus"));
+        assert!(!blob.contains("companion"));
+
+        let (targets, has_companion) =
+            summarize_module_zn_config(&m1.join("zn_modules.txt")).unwrap();
+        assert_eq!(targets, vec!["name=adbd".to_string()]);
+        assert!(has_companion);
+        let (targets, has_companion) =
+            summarize_module_zn_config(&m2.join("zn_modules.txt")).unwrap();
+        assert_eq!(
+            targets,
+            vec![
+                "name=logd".to_string(),
+                "path=/system/bin/logd".to_string()
+            ]
+        );
+        assert!(!has_companion);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_line_rejects_malformed_input() {
+        assert_eq!(
+            parse_zn_line("name=adbd", "m"),
+            Err("missing scope filter")
+        );
+        assert_eq!(parse_zn_line("lib/x.so", "m"), Err("missing scope filter"));
+        assert_eq!(
+            parse_zn_line("name= lib/x.so", "m"),
+            Err("empty filter")
+        );
+        assert_eq!(
+            parse_zn_line("name=a foo lib/x.so", "m"),
+            Err("invalid filter type, should be path either name")
+        );
+        assert_eq!(
+            parse_zn_line("companion", "m"),
+            Err("missing library path")
+        );
+        assert_eq!(
+            parse_zn_line("name=a companion lib/$moduleId.so companion", "mod"),
+            Ok(ZnLine {
+                filters: vec![ZnFilter {
+                    is_path: false,
+                    raw: "a".to_string()
+                }],
+                lib_subpath: "lib/mod.so".to_string(),
+                companion: true
+            })
+        );
+        assert_eq!(
+            parse_zn_line("name=a companion lib/lib${moduleId}.so", "mod"),
+            Ok(ZnLine {
+                filters: vec![ZnFilter {
+                    is_path: false,
+                    raw: "a".to_string()
+                }],
+                lib_subpath: "lib/libmod.so".to_string(),
+                companion: true
+            })
+        );
     }
 
     #[test]

@@ -330,7 +330,9 @@ impl ZygoteAbiManager {
         on_poll_step: &mut dyn FnMut(),
     ) -> AttachResult {
         log::info!("rearm: attaching to running {} (pid {})", what, pid);
-        let child_pid = match spawn_tracer_process(&self.tracer_path, pid, Some(mode_flag), false) {
+        let child_pid =
+            match spawn_tracer_process(&self.tracer_path, &self.work_dir, pid, Some(mode_flag), false)
+            {
             Ok(c) => c,
             Err(e) => {
                 log::error!("spawn injector for {} (pid {}): {}", what, pid, e);

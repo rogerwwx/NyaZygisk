@@ -266,7 +266,7 @@ impl AppMonitor {
             zygote_pidfds: BTreeMap::new(),
             pidfd_supported: true,
             ctl_buf: vec![0u8; CTL_HEADER_LEN + MAX_CTL_PAYLOAD_LEN],
-            ptrace_bus: PtraceBus::new(),
+            ptrace_bus: PtraceBus::new(work_dir.to_path_buf()),
             abi,
             recovery: ZygoteRecovery::new(),
             missed_watch: MissedZygoteWatch::new(),
@@ -527,7 +527,13 @@ impl AppMonitor {
             }
         }
 
-        match spawn_tracer_process(self.abi.tracer_path(), 1, Some("--init-agent"), false) {
+        match spawn_tracer_process(
+            self.abi.tracer_path(),
+            &self.work_dir,
+            1,
+            Some("--init-agent"),
+            false,
+        ) {
             Ok(child_pid) => {
                 self.bootstrap_started = Some(Instant::now());
                 self.ptrace_bus.init_injector = Some(child_pid);
@@ -1083,8 +1089,13 @@ impl AppMonitor {
             && self.ptrace_bus.init_injector.is_none()
             && get_tracer_pid(1) <= 0
             && has_library_mapped(1, BRIDGE_LIB_NAME)
-            && let Ok(child_pid) =
-                spawn_tracer_process(self.abi.tracer_path(), 1, Some("--init-agent"), true)
+            && let Ok(child_pid) = spawn_tracer_process(
+                self.abi.tracer_path(),
+                &self.work_dir,
+                1,
+                Some("--init-agent"),
+                true,
+            )
         {
             self.ptrace_bus.aux_injectors.insert(child_pid);
         }

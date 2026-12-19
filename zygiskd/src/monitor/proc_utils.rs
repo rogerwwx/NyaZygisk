@@ -506,6 +506,7 @@ pub fn spawn_daemon_process(daemon_path: &Path, work_dir: &Path) -> io::Result<i
 /// so a dying monitor never kills an active injector while its tracee is parked in `SIGSTOP`.
 pub fn spawn_tracer_process(
     tracer_path: &Path,
+    work_dir: &Path,
     target_pid: i32,
     mode_flag: Option<&str>,
     quiet_stdio: bool,
@@ -514,7 +515,13 @@ pub fn spawn_tracer_process(
         .file_name()
         .unwrap_or(tracer_path.as_os_str());
     let mut cmd = Command::new(tracer_path);
-    cmd.arg0(arg0).arg("trace").arg(target_pid.to_string());
+    // Pass the work directory explicitly so a non-default `--workdir` monitor still
+    // reaches the same daemon socket and config as its tracers.
+    cmd.arg0(arg0)
+        .arg("--workdir")
+        .arg(work_dir)
+        .arg("trace")
+        .arg(target_pid.to_string());
     if let Some(flag) = mode_flag {
         cmd.arg(flag);
     }
