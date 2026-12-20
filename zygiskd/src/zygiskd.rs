@@ -134,7 +134,7 @@ static TMP_PATH: OnceLock<String> = OnceLock::new();
 static SELF_EXE: OnceLock<PathBuf> = OnceLock::new();
 static DAEMON_LOCK: OnceLock<fs::File> = OnceLock::new();
 static CONTROLLER_SOCKET: OnceLock<String> = OnceLock::new();
-static DAEMON_SOCKET_PATH: OnceLock<String> = OnceLock::new();
+static DAEMON_SOCKET_NAME: OnceLock<String> = OnceLock::new();
 static SHARED_MEMORY: OnceLock<SharedShm> = OnceLock::new();
 static NEXT_ZN_BROKER_ID: AtomicU64 = AtomicU64::new(1);
 static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
@@ -221,7 +221,7 @@ pub fn main(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
         }
     }
 
-    info!("Daemon listening on {}", DAEMON_SOCKET_PATH.get().unwrap());
+    info!("Daemon listening on @{}", DAEMON_SOCKET_NAME.get().unwrap());
 
     // Main event loop: accept and dispatch incoming connections to workers.
     for stream in listener.incoming() {
@@ -456,14 +456,10 @@ fn initialize_globals(tmp_path: Option<&str>, self_exe: PathBuf) -> Result<()> {
     let _ = DAEMON_LOCK.set(lock_file);
 
     CONTROLLER_SOCKET
-        .set(format!("{}/init_monitor", TMP_PATH.get().unwrap()))
+        .set(utils::monitor_socket_name(TMP_PATH.get().unwrap()))
         .unwrap();
-    DAEMON_SOCKET_PATH
-        .set(format!(
-            "{}/{}",
-            TMP_PATH.get().unwrap(),
-            lp_select!("/cp32.sock", "/cp64.sock")
-        ))
+    DAEMON_SOCKET_NAME
+        .set(utils::daemon_socket_name(TMP_PATH.get().unwrap()))
         .unwrap();
     if let Err(e) = initialize_shared_memory() {
         warn!(
@@ -781,8 +777,10 @@ fn create_library_fd(so_path: &Path, memfd_name: &str) -> Result<OwnedFd> {
 
 /// Creates and binds the main daemon Unix socket.
 fn create_daemon_socket() -> Result<UnixListener> {
+    // The listening socket keeps the zygote SID via sockcreate so the existing
+    // `zygote`/`system_server` unix_stream_socket connectto rules apply unchanged.
     utils::set_socket_create_context("u:r:zygote:s0")?;
-    let listener = utils::unix_listener_from_path(DAEMON_SOCKET_PATH.get().unwrap());
+    let listener = utils::unix_listener_abstract(DAEMON_SOCKET_NAME.get().unwrap());
     let _ = utils::set_socket_create_context("");
     listener
 }
@@ -1867,7 +1865,7 @@ fn spawn_config_watcher(work_dir: String) {
     let config_dir = {
         let trimmed = work_dir.trim_end_matches('/');
         if trimmed.is_empty() {
-            "/data/system_de/nyazygisk".to_owned()
+            crate::constants::DEFAULT_WORK_DIR.to_owned()
         } else {
             trimmed.to_owned()
         }

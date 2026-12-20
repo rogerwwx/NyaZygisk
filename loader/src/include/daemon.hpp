@@ -12,8 +12,6 @@
 #define LP_SELECT(lp32, lp64) lp32
 #endif
 
-constexpr auto kCPSocketName = "/" LP_SELECT("cp32", "cp64") ".sock";
-
 class UniqueFd {
     using Fd = int;
 
@@ -90,7 +88,7 @@ enum class MountNamespace { Clean, Root };
 
 void Init(const char* path);
 
-std::string GetTmpPath();
+size_t GetTmpPath(char* out, size_t out_cap);
 
 int Connect(uint8_t retry);
 

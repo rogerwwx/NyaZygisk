@@ -207,7 +207,7 @@ bool loadModulesFromBootstrapFd(int boot_fd) {
     } else if (header[2] == 1) {
         engine = zn::hook::PltEngine::kByteHook;
     }
-    set_config_overrides(anon_mem, custom_linker, engine == zn::hook::PltEngine::kLsplt);
+    set_config_overrides(anon_mem, custom_linker, static_cast<int>(engine));
     zn::hook::setPltEngine(engine);
 
     // ZN_OTHER returns from entry() before zygiskd::Init(), so the daemon work directory

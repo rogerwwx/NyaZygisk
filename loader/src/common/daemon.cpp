@@ -7,7 +7,11 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <array>
 #include <climits>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
 
 #include "logging.hpp"
 #include "socket_utils.hpp"
@@ -34,11 +38,43 @@ static_assert(sizeof(ShmLayout) == sizeof(uint32_t) * (1 + SHM_HASH_MAP_SIZE * 2
 }  // namespace constants
 
 namespace zygiskd {
-static std::string TMP_PATH;
+namespace {
+constexpr size_t kMaxTmpPath = 255;
+constexpr unsigned char kTmpPathKey = 0x6d;
+std::array<unsigned char, kMaxTmpPath + 1> g_tmp_path_enc{};
+std::atomic<size_t> g_tmp_path_len{0};
+
+inline unsigned char tmp_path_mask(size_t i) {
+    return static_cast<unsigned char>(kTmpPathKey + static_cast<unsigned char>(i * 0x9dU));
+}
+
+// 64-bit FNV-1a over the work directory; zygiskd derives the same value to bind the
+// daemon socket under an abstract name (see utils::daemon_socket_name in Rust).
+uint64_t Fnv1a64(const char *data, size_t len) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        hash ^= static_cast<unsigned char>(data[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+}  // namespace
+
 static constants::ShmLayout *g_shm_base = nullptr;
 static bool g_shm_init_attempted = false;
 
-void Init(const char *path) { TMP_PATH = path; }
+void Init(const char *path) {
+    if (path == nullptr) {
+        g_tmp_path_enc.fill(0);
+        g_tmp_path_len.store(0, std::memory_order_release);
+        return;
+    }
+    size_t len = strnlen(path, kMaxTmpPath);
+    for (size_t i = 0; i <= len; ++i) {
+        g_tmp_path_enc[i] = static_cast<unsigned char>(path[i]) ^ tmp_path_mask(i);
+    }
+    g_tmp_path_len.store(len, std::memory_order_release);
+}
 
 void UnmapSharedMemory() {
     if (g_shm_base) {
@@ -47,7 +83,17 @@ void UnmapSharedMemory() {
     }
 }
 
-std::string GetTmpPath() { return TMP_PATH; }
+size_t GetTmpPath(char *out, size_t out_cap) {
+    size_t len = g_tmp_path_len.load(std::memory_order_acquire);
+    if (out == nullptr || out_cap == 0 || len > kMaxTmpPath || len + 1 > out_cap) {
+        if (out != nullptr && out_cap > 0) out[0] = '\0';
+        return 0;
+    }
+    for (size_t i = 0; i <= len; ++i) {
+        out[i] = static_cast<char>(g_tmp_path_enc[i] ^ tmp_path_mask(i));
+    }
+    return len;
+}
 
 // Bounds how long a request can block on the daemon once connected. Without this,
 // a stalled or overloaded daemon leaves the caller (potentially a zygote/app
@@ -65,18 +111,34 @@ static void SetSocketTimeout(int fd, int timeout_ms) {
 }
 
 int Connect(uint8_t retry) {
-    struct sockaddr_un addr{
-        .sun_family = AF_UNIX,
-        .sun_path = {0},
-    };
-    auto socket_path = GetTmpPath() + kCPSocketName;
-    if (socket_path.size() >= sizeof(addr.sun_path)) {
-        LOGE("socket path too long: %s", socket_path.c_str());
+    // The daemon listens on an abstract AF_UNIX socket named
+    // "nz_cp{32|64}_<fnv1a64(workdir)>". An abstract name has no filesystem path, so
+    // it never shows up in /proc/net/unix and uid-1000 system_server can connect
+    // without traversing the root-only /data/adb work directory.
+    char tmp_path[kMaxTmpPath + 1];
+    const size_t tmp_len = GetTmpPath(tmp_path, sizeof(tmp_path));
+    if (tmp_len == 0) {
+        memset(tmp_path, 0, sizeof(tmp_path));
+        LOGE("work directory is not initialized");
+        errno = ENOENT;
+        return -1;
+    }
+    const uint64_t hash = Fnv1a64(tmp_path, tmp_len);
+    memset(tmp_path, 0, sizeof(tmp_path));
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    // sun_path[0] remains '\0' (abstract namespace); the name starts at sun_path + 1.
+    const int name_len =
+        snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "nz_cp" LP_SELECT("32", "64") "_%016llx",
+                 static_cast<unsigned long long>(hash));
+    if (name_len <= 0 || static_cast<size_t>(name_len) >= sizeof(addr.sun_path) - 1) {
+        LOGE("daemon socket name invalid");
         errno = ENAMETOOLONG;
         return -1;
     }
-    memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
-    socklen_t socklen = sizeof(addr);
+    const socklen_t socklen = static_cast<socklen_t>(
+        offsetof(struct sockaddr_un, sun_path) + 1 + static_cast<size_t>(name_len));
 
     while (retry--) {
         int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
