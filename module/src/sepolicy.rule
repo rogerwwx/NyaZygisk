@@ -7,9 +7,8 @@
 # AOSP connectto rules instead of a custom SELinux type. No socket file is created.
 allow zygote zygote unix_stream_socket connectto
 
-# The daemon control socket is created with sockcreate=u:r:zygote:s0.
-# Native artd modules need access to the socket path and peer socket.
-allow artd zygote_socket sock_file {read write getattr}
+# The daemon control socket is an abstract socket created with sockcreate=u:r:zygote:s0.
+# Native artd modules connect to the abstract peer socket.
 allow artd zygote unix_stream_socket connectto
 # Late load injects a system_server that is already running, and the injected library
 # pings the daemon before any mode-specific work, returning when that fails. It connects
