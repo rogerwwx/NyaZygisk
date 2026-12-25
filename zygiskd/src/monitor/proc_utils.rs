@@ -363,8 +363,7 @@ pub fn is_init_agent_enabled(work_dir: &Path) -> bool {
 }
 
 /// Sweeps `/proc` on monitor startup to resume any untraced `init`-spawned Zygote, `hyos_spawner`,
-/// `artd`, or `zn_modules.txt` target left stranded in `SIGSTOP` (`State == 'T'`) by a crashed
-/// monitor.
+/// or `zn_modules.txt` target left stranded in `SIGSTOP` (`State == 'T'`) by a crashed monitor.
 /// Returns `true` if a Zygote matching `abi_program_path` was resumed so recovery can be armed.
 pub fn sweep_orphaned_stopped_targets(abi_program_path: &str, zn_rules: &[ZnTargetRule]) -> bool {
     let mut resumed_own_zygote = false;
@@ -388,10 +387,9 @@ pub fn sweep_orphaned_stopped_targets(abi_program_path: &str, zn_rules: &[ZnTarg
         ) && is_zygote_cmdline(pid);
         let is_hyos =
             clean_prog == "/system_ext/bin/hyos_spawner" || clean_prog.ends_with("/hyos_spawner");
-        let is_artd = cfg!(target_pointer_width = "64") && zn_config::is_artd_path(&clean_prog);
         let is_zn = zn_config::matches_zn_target(zn_rules, &clean_prog);
 
-        if !(is_zygote || is_hyos || is_artd || is_zn) {
+        if !(is_zygote || is_hyos || is_zn) {
             continue;
         }
         // Re-verify `tracer_pid == 0` immediately before sending SIGCONT so we never race a tracer.

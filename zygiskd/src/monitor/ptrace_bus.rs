@@ -586,20 +586,12 @@ impl PtraceBus {
             || clean_prog.ends_with("/hyos_spawner");
         #[cfg(target_pointer_width = "32")]
         let is_hyos_spawner = false;
-        // artd is spawned by init, not zygote, so the monitor has to hand it to the
-        // injector. The fork loads every native ZN module into it as an auxiliary target.
-        #[cfg(target_pointer_width = "64")]
-        let is_artd = zn_config::is_artd_path(&clean_prog);
-        #[cfg(target_pointer_width = "32")]
-        let is_artd = false;
-
         let is_zn_other = !is_zygote
             && !is_hyos_spawner
-            && !is_artd
             && zn_config::matches_zn_target(zn_rules, &clean_prog)
             && matches_elf_bitness(pid);
 
-        if !(is_zygote || is_hyos_spawner || is_artd || is_zn_other) {
+        if !(is_zygote || is_hyos_spawner || is_zn_other) {
             return false;
         }
         if is_zygote {
@@ -608,15 +600,13 @@ impl PtraceBus {
 
         let target_label = if is_hyos_spawner {
             "hyos_spawner"
-        } else if is_artd {
-            "artd"
         } else if is_zn_other {
             "zn_target"
         } else {
             "zygote"
         };
 
-        let tracer_path: PathBuf = if is_hyos_spawner || is_artd || is_zn_other {
+        let tracer_path: PathBuf = if is_hyos_spawner || is_zn_other {
             let (allowed, first_trip) = self
                 .aux_circuit
                 .check_and_record(&clean_prog, Instant::now());
@@ -739,7 +729,7 @@ impl PtraceBus {
                 return false;
             }
 
-            if is_hyos_spawner || is_artd || is_zn_other {
+            if is_hyos_spawner || is_zn_other {
                 let mode = is_zn_other.then_some("--zn-other");
                 match spawn_tracer_process(&tracer_path, &self.work_dir, pid, mode, false) {
                     Ok(child_pid) => {

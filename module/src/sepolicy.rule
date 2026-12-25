@@ -7,9 +7,6 @@
 # AOSP connectto rules instead of a custom SELinux type. No socket file is created.
 allow zygote zygote unix_stream_socket connectto
 
-# The daemon control socket is an abstract socket created with sockcreate=u:r:zygote:s0.
-# Native artd modules connect to the abstract peer socket.
-allow artd zygote unix_stream_socket connectto
 # Late load injects a system_server that is already running, and the injected library
 # pings the daemon before any mode-specific work, returning when that fails. It connects
 # as u:r:system_server:s0 to the same abstract socket.
@@ -24,15 +21,6 @@ allow zygote magisk memfd_file { getattr read write map execute }
 allow zygote su memfd_file { getattr read write map execute }
 allow zygote ksu memfd_file { getattr read write map execute }
 allow zygote nsfs file { getattr open read }
-# artd receives module libraries as memfds. Keep these grants scoped to its domain.
-allow artd tmpfs file { open getattr map read write execute }
-allow artd magisk memfd_file { getattr read write map execute }
-allow artd su memfd_file { getattr read write map execute }
-allow artd ksu memfd_file { getattr read write map execute }
-# Chained ZN hooks fall back to a memfd-backed RX stub when anonymous execmem is denied.
-# These memfds are created inside artd, rather than received from the root daemon.
-allow artd artd_tmpfs file { getattr read write map execute }
-allow artd artd memfd_file { getattr read write map execute }
 
 # A module library reaches a specializing process as a memfd passed over the control
 # socket, and the receiver needs read and write on it to accept the descriptor at all plus

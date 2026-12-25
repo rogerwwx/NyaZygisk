@@ -461,14 +461,6 @@ pub fn matches_zn_target(rules: &[ZnTargetRule], clean_prog: &str) -> bool {
     false
 }
 
-/// Matches the 64-bit ART daemon, including versioned ART APEX paths. The fork injects
-/// every native ZN module into artd as an auxiliary target, like `hyos_spawner`.
-pub fn is_artd_path(path: &str) -> bool {
-    let path = path.strip_suffix(" (deleted)").unwrap_or(path);
-    path == "/apex/com.android.art/bin/artd"
-        || (path.starts_with("/apex/com.android.art@") && path.ends_with("/bin/artd"))
-}
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -696,25 +688,6 @@ mod tests {
         assert!(is_skipped_init_target("/system/bin/app_process64"));
     }
 
-    #[test]
-    fn artd_paths_match_fork_aux_targets() {
-        for p in [
-            "/apex/com.android.art/bin/artd",
-            "/apex/com.android.art@371000000/bin/artd",
-            "/apex/com.android.art@371000000/bin/artd (deleted)",
-        ] {
-            assert!(is_artd_path(p), "rejected artd path {p}");
-        }
-        for p in [
-            "/apex/com.android.art/bin/art_exec",
-            "/apex/com.android.art/bin/dex2oat64",
-            "/data/local/tmp/artd",
-            "/apex/com.android.art/bin/artd_fake",
-            "/apex/com.android.art_fake/bin/artd",
-        ] {
-            assert!(!is_artd_path(p), "accepted non-artd path {p}");
-        }
-    }
     #[test]
     fn multi_target_lines_and_zygote_bitness_disambiguation() {
         let root = std::env::temp_dir().join(format!(

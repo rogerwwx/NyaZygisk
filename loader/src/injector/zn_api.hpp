@@ -19,7 +19,6 @@ void initHookEngine();
 
 // HyperOS Runtime support
 bool isHyosSpawner();
-bool isArtD();
 void initHyosRuntime();
 bool isHyosRuntime();
 

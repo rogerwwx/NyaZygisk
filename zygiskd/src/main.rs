@@ -85,7 +85,6 @@ mod stage;
 mod utils;
 mod zn_companion;
 mod zn_config;
-mod zn_peer;
 mod zygiskd;
 
 use crate::constants::{DEFAULT_WORK_DIR, ZKSU_VERSION};

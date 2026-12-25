@@ -1,6 +1,5 @@
 #include "obfuscated_string.hpp"
 #include "zn_api.hpp"
-#include "zn_targets.hpp"
 #include "hyos_process.hpp"
 #include "daemon.hpp"
 
@@ -535,12 +534,6 @@ const ZygiskNextAPI* getApiForVersion(int target_api_version) {
 
 void initHookEngine() {
     zn::hook::initPltEngineFromConfig();
-}
-
-bool isArtD() {
-    char path[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    return n > 0 && isArtDPath(std::string_view(path, static_cast<size_t>(n)));
 }
 
 bool isHyosSpawner() {
