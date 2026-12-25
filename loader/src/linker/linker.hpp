@@ -2,9 +2,11 @@
 
 #include <link.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -71,6 +73,13 @@ public:
         return a >= map_start_ && a < map_start_ + map_size_;
     }
 
+    // Per-image __cxa_atexit / __cxa_finalize / __cxa_thread_atexit_impl state.
+    void RegisterAtExit(void (*fn)(void *), void *arg, void *dso);
+    void RunAtExitHandlers(void *dso = nullptr);
+    void IncrementActiveTlsDtors() { active_tls_dtors_.fetch_add(1, std::memory_order_acq_rel); }
+    void DecrementActiveTlsDtors() { active_tls_dtors_.fetch_sub(1, std::memory_order_acq_rel); }
+    size_t ActiveTlsDtors() const { return active_tls_dtors_.load(std::memory_order_acquire); }
+
 private:
     Image() = default;
 
@@ -93,6 +102,9 @@ private:
     // image (Bsymbolic-style), then DT_NEEDED libraries, then RTLD_DEFAULT.
     void *ResolveSymbol(const char *name, bool *is_weak_undef) const;
 
+    bool InMappedRange(uintptr_t addr, size_t len) const;
+    const char *StrtabString(size_t off) const;
+
     std::string name_;
 
     // The whole reservation (every PT_LOAD, aligned up). munmap target.
@@ -107,6 +119,7 @@ private:
 
     // Parsed from PT_DYNAMIC.
     const char *strtab_ = nullptr;
+    size_t strsz_ = 0;
     const ElfW(Sym) *symtab_ = nullptr;
 
     const uint32_t *gnu_bucket_ = nullptr;
@@ -157,12 +170,24 @@ private:
 
     const ElfW(Dyn) *dynamic_ = nullptr;
     bool bind_now_ = false;
+    bool cfi_registered_ = false;
+
+    struct AtExitEntry {
+        void (*fn)(void *);
+        void *arg;
+        void *dso;
+    };
+    std::mutex atexit_lock_;
+    std::vector<AtExitEntry> atexit_entries_;
+    std::atomic<size_t> active_tls_dtors_{0};
 };
 
 // Public entry points used by the module loaders (module.cpp / zn_loader.cpp).
 // Load a module from an fd; on success returns an opaque handle usable with the
 // functions below. On kUnsupported the caller may retry with android_dlopen_ext.
 void *Dlopen(int fd, const char *name, bool anonymous, LoadError *err);
+void *TryDlsym(void *handle, const char *name, bool *found);
+bool TryDlclose(void *handle, bool *found);
 void *Dlsym(void *handle, const char *name);
 bool Dlclose(void *handle);
 bool IsOurHandle(void *handle);

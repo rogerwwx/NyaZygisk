@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace zn::hook {
 
@@ -14,6 +15,10 @@ PltEngine getPltEngine();
 // Single-module PLT hooks use direct GOT patching and allocate zero slabs.
 size_t getStubSlabCount();
 
+// Invokes `fn(code_base, code_size, arg)` for every live RX stub slab without
+// holding the internal StubPool lock across the callback.
+void forEachStubSlab(void (*fn)(uintptr_t code_base, size_t size, void* arg), void* arg);
+
 // Coordinates YukiPLT's process-owner guard across fork() when YukiPLT was
 // initialized in the parent (e.g. a ZN module hooked a symbol in Zygote).
 // Returns true if the caller must invoke afterForkParent/afterForkChild.
@@ -24,6 +29,10 @@ void afterForkChild();
 // True if ByteHook was initialized or any inline/PLT hook chain is active
 // (so libzygisk.so and its dispatch stubs must stay mapped).
 bool hasActiveHooks();
+
+// Reclaims idle YukiPLT storage if YukiPLT was initialized in this process and
+// has no active hooks remaining (no-op if YukiPLT was never initialized).
+void trimIdleStorage();
 
 // Multi-module chain-capable PLT hook. Calling with hook == previously returned
 // *original unhooks that module's entry without disrupting other modules in the chain.

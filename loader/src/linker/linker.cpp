@@ -4,8 +4,16 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <asm/hwcap.h>
+#ifndef HWCAP2_BTI
+#define HWCAP2_BTI (1UL << 17)
+#endif
+#endif
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -16,6 +24,11 @@
 #include "logging.hpp"
 #include "reloc_arch.hpp"
 #include "relocate.hpp"
+
+// Defined in injector/clean.cpp; registers/unregisters CFI unchecked shadow slots
+// symmetrically for custom-loaded images.
+void register_cfi_unchecked(uintptr_t base, size_t size);
+void unregister_cfi_unchecked(uintptr_t base, size_t size);
 
 namespace linker {
 
@@ -40,28 +53,66 @@ int ToProt(ElfW(Word) p_flags) {
     return prot;
 }
 
+#if defined(__aarch64__)
+struct Aarch64Hwcap {
+    unsigned long hwcap;
+    unsigned long hwcap2;
+};
+
+Aarch64Hwcap GetAarch64Hwcap() {
+    static std::atomic<bool> hwcap_cached{false};
+    static std::atomic<unsigned long> cached_hwcap{0};
+    static std::atomic<unsigned long> cached_hwcap2{0};
+    if (!hwcap_cached.load(std::memory_order_acquire)) {
+        cached_hwcap.store(getauxval(AT_HWCAP), std::memory_order_relaxed);
+        cached_hwcap2.store(getauxval(AT_HWCAP2), std::memory_order_relaxed);
+        hwcap_cached.store(true, std::memory_order_release);
+    }
+    return {cached_hwcap.load(std::memory_order_relaxed),
+            cached_hwcap2.load(std::memory_order_relaxed)};
+}
+#endif
+
 // Call a GNU ifunc resolver matching Bionic's per-architecture ABI.
 ElfW(Addr) CallIfuncResolver(uintptr_t resolver_addr) {
 #if defined(__aarch64__)
+    // Match Bionic/glibc 40-byte __ifunc_arg_t (adds _hwcap3/_hwcap4 since Android 15+).
     struct Aarch64IfuncArg {
         unsigned long size;
         unsigned long hwcap;
         unsigned long hwcap2;
+        unsigned long hwcap3;
+        unsigned long hwcap4;
     };
+    static_assert(sizeof(Aarch64IfuncArg) == 40);
     constexpr unsigned long kIfuncArgHwcap = (1ULL << 62);
-    unsigned long hwcap = getauxval(AT_HWCAP);
-    unsigned long hwcap2 = getauxval(AT_HWCAP2);
-    Aarch64IfuncArg arg{sizeof(Aarch64IfuncArg), hwcap, hwcap2};
+    const auto [hwcap, hwcap2] = GetAarch64Hwcap();
+    const Aarch64IfuncArg arg{sizeof(Aarch64IfuncArg), hwcap, hwcap2, 0, 0};
     using ResolverFn = ElfW(Addr) (*)(uint64_t, const Aarch64IfuncArg *);
     return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap | kIfuncArgHwcap, &arg);
 #elif defined(__arm__)
-    unsigned long hwcap = getauxval(AT_HWCAP);
+    static std::atomic<bool> hwcap_cached{false};
+    static std::atomic<unsigned long> cached_hwcap{0};
+    if (!hwcap_cached.load(std::memory_order_acquire)) {
+        cached_hwcap.store(getauxval(AT_HWCAP), std::memory_order_relaxed);
+        hwcap_cached.store(true, std::memory_order_release);
+    }
+    const unsigned long hwcap = cached_hwcap.load(std::memory_order_relaxed);
     using ResolverFn = ElfW(Addr) (*)(unsigned long);
     return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap);
 #elif defined(__riscv)
-    unsigned long hwcap = getauxval(AT_HWCAP);
+    static std::atomic<bool> hwcap_cached{false};
+    static std::atomic<unsigned long> cached_hwcap{0};
+    static std::atomic<void *> cached_hwprobe{nullptr};
+    if (!hwcap_cached.load(std::memory_order_acquire)) {
+        cached_hwcap.store(getauxval(AT_HWCAP), std::memory_order_relaxed);
+        cached_hwprobe.store(dlsym(RTLD_DEFAULT, "__riscv_hwprobe"), std::memory_order_relaxed);
+        hwcap_cached.store(true, std::memory_order_release);
+    }
+    const unsigned long hwcap = cached_hwcap.load(std::memory_order_relaxed);
+    void *hwprobe = cached_hwprobe.load(std::memory_order_relaxed);
     using ResolverFn = ElfW(Addr) (*)(uint64_t, void *, void *);
-    return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap, nullptr, nullptr);
+    return reinterpret_cast<ResolverFn>(resolver_addr)(hwcap, hwprobe, nullptr);
 #else
     return reinterpret_cast<ElfW(Addr) (*)()>(resolver_addr)();
 #endif
@@ -108,6 +159,23 @@ ImageRegistry &Registry() {
 
 }  // namespace
 
+bool Image::InMappedRange(uintptr_t addr, size_t len) const {
+    if (map_size_ == 0 || addr < map_start_) return false;
+    const uintptr_t offset = addr - map_start_;
+    return offset <= map_size_ && len <= map_size_ - offset;
+}
+
+const char *Image::StrtabString(size_t off) const {
+    if (strtab_ == nullptr) return nullptr;
+    const auto strtab_addr = reinterpret_cast<uintptr_t>(strtab_);
+    if (!InMappedRange(strtab_addr, 1)) return nullptr;
+    const size_t max_len = (strsz_ > 0) ? strsz_ : (map_start_ + map_size_ - strtab_addr);
+    if (off >= max_len) return nullptr;
+    const char *s = strtab_ + off;
+    if (memchr(s, '\0', max_len - off) == nullptr) return nullptr;
+    return s;
+}
+
 // --------------------------------------------------------------------------
 // Mapping
 // --------------------------------------------------------------------------
@@ -124,16 +192,28 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
     bool needs_page_compat = false;
     for (const auto &ph : phdrs) {
         if (ph.p_type != PT_LOAD) continue;
+        if (ph.p_memsz < ph.p_filesz) {
+            LOGE("linker: invalid PT_LOAD (p_memsz < p_filesz) in %s", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        uintptr_t seg_end = 0;
+        if (__builtin_add_overflow(static_cast<uintptr_t>(ph.p_vaddr),
+                                   static_cast<uintptr_t>(ph.p_memsz), &seg_end)) {
+            LOGE("linker: PT_LOAD vaddr+memsz overflow in %s", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
         if (ph.p_align > max_align && (ph.p_align & (ph.p_align - 1)) == 0) {
             max_align = ph.p_align;
         }
         if (ph.p_vaddr < min_vaddr) min_vaddr = ph.p_vaddr;
-        if (ph.p_vaddr + ph.p_memsz > max_vaddr) max_vaddr = ph.p_vaddr + ph.p_memsz;
+        if (seg_end > max_vaddr) max_vaddr = seg_end;
         if (((ph.p_vaddr ^ ph.p_offset) & (pg - 1)) != 0 || (ph.p_align > 0 && ph.p_align < pg)) {
             needs_page_compat = true;
         }
     }
-    if (min_vaddr == UINTPTR_MAX || max_vaddr <= min_vaddr) {
+    if (min_vaddr == UINTPTR_MAX || max_vaddr <= min_vaddr || max_vaddr > UINTPTR_MAX - (pg - 1)) {
         LOGE("linker: no valid PT_LOAD segments in %s", name_.c_str());
         *err = LoadError::kError;
         return false;
@@ -258,13 +338,26 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
             }
         }
     }
+    size_t phdr_bytes = 0;
+    if (phdr_ == nullptr || __builtin_mul_overflow(phnum_, sizeof(ElfW(Phdr)), &phdr_bytes) ||
+        !InMappedRange(reinterpret_cast<uintptr_t>(phdr_), phdr_bytes)) {
+        LOGE("linker: cannot locate valid mapped program headers in %s", name_.c_str());
+        *err = LoadError::kError;
+        return false;
+    }
 
     // Does the module opt into AArch64 BTI? Only then may we add PROT_BTI to its
     // executable segments; doing so on a module without landing pads would fault.
     for (const auto &ph : phdrs) {
         if (ph.p_type == PT_GNU_PROPERTY) {
-            wants_bti_ = GnuPropertyNoteHasBti(
-                reinterpret_cast<const uint8_t *>(load_bias_ + ph.p_vaddr), ph.p_memsz);
+            const uintptr_t note_addr = load_bias_ + ph.p_vaddr;
+            if (!InMappedRange(note_addr, ph.p_memsz)) {
+                LOGE("linker: PT_GNU_PROPERTY out of mapped range in %s", name_.c_str());
+                *err = LoadError::kError;
+                return false;
+            }
+            wants_bti_ = GnuPropertyNoteHasBti(reinterpret_cast<const uint8_t *>(note_addr),
+                                               ph.p_memsz);
             break;
         }
     }
@@ -277,62 +370,79 @@ bool Image::MapSegments(int fd, const ElfW(Ehdr) & ehdr, const std::vector<ElfW(
 
 bool Image::ParseDynamic(LoadError *err) {
     // Find PT_DYNAMIC from the mapped phdrs.
+    const ElfW(Phdr) *dyn_ph = nullptr;
     for (size_t i = 0; i < phnum_; i++) {
         if (phdr_[i].p_type == PT_DYNAMIC) {
-            dynamic_ = reinterpret_cast<const ElfW(Dyn) *>(load_bias_ + phdr_[i].p_vaddr);
-        }
-        if (phdr_[i].p_type == PT_GNU_RELRO) {
-            // Recorded for Protect(); nothing to do here.
+            dyn_ph = &phdr_[i];
+            break;
         }
     }
-    if (dynamic_ == nullptr) {
-        LOGE("linker: no PT_DYNAMIC in %s", name_.c_str());
+    if (dyn_ph == nullptr || dyn_ph->p_memsz < sizeof(ElfW(Dyn))) {
+        LOGE("linker: no valid PT_DYNAMIC in %s", name_.c_str());
         *err = LoadError::kError;
         return false;
     }
+    const uintptr_t dyn_addr = load_bias_ + dyn_ph->p_vaddr;
+    if (!InMappedRange(dyn_addr, dyn_ph->p_memsz)) {
+        LOGE("linker: PT_DYNAMIC out of mapped range in %s", name_.c_str());
+        *err = LoadError::kError;
+        return false;
+    }
+    dynamic_ = reinterpret_cast<const ElfW(Dyn) *>(dyn_addr);
+    const size_t dyn_count = dyn_ph->p_memsz / sizeof(ElfW(Dyn));
 
     const ElfW(Addr) bias = load_bias_;
     size_t plt_rel_type = 0;
+    size_t syment = sizeof(ElfW(Sym));
+    size_t relaent = sizeof(ElfW(Rela));
+    size_t relent = sizeof(ElfW(Rel));
+    size_t relrent = sizeof(ElfW(Relr));
+    size_t rela_size = 0;
+    size_t rel_size = 0;
+    size_t relr_size = 0;
+    size_t init_array_size = 0;
+    size_t fini_array_size = 0;
+    uintptr_t gnu_hash_addr = 0;
+    uintptr_t sysv_hash_addr = 0;
 
-    for (const ElfW(Dyn) *d = dynamic_; d->d_tag != DT_NULL; d++) {
+    for (size_t di = 0; di < dyn_count && dynamic_[di].d_tag != DT_NULL; ++di) {
+        const ElfW(Dyn) *d = &dynamic_[di];
         switch (d->d_tag) {
             case DT_STRTAB:
                 strtab_ = reinterpret_cast<const char *>(bias + d->d_un.d_ptr);
                 break;
+            case DT_STRSZ:
+                strsz_ = d->d_un.d_val;
+                break;
             case DT_SYMTAB:
                 symtab_ = reinterpret_cast<const ElfW(Sym) *>(bias + d->d_un.d_ptr);
                 break;
-            case DT_GNU_HASH: {
-                auto *h = reinterpret_cast<const uint32_t *>(bias + d->d_un.d_ptr);
-                gnu_nbucket_ = h[0];
-                gnu_symndx_ = h[1];
-                gnu_maskwords_ = h[2];
-                gnu_shift2_ = h[3];
-                gnu_bloom_ = reinterpret_cast<const ElfW(Addr) *>(h + 4);
-                gnu_bucket_ = reinterpret_cast<const uint32_t *>(gnu_bloom_ + gnu_maskwords_);
-                gnu_chain_ = gnu_bucket_ + gnu_nbucket_ - gnu_symndx_;
-                has_gnu_hash_ = true;
+            case DT_SYMENT:
+                syment = d->d_un.d_val;
                 break;
-            }
-            case DT_HASH: {
-                auto *h = reinterpret_cast<const uint32_t *>(bias + d->d_un.d_ptr);
-                sysv_nbucket_ = h[0];
-                sysv_nchain_ = h[1];
-                sysv_bucket_ = h + 2;
-                sysv_chain_ = sysv_bucket_ + sysv_nbucket_;
+            case DT_GNU_HASH:
+                gnu_hash_addr = bias + d->d_un.d_ptr;
                 break;
-            }
+            case DT_HASH:
+                sysv_hash_addr = bias + d->d_un.d_ptr;
+                break;
             case DT_RELA:
                 rela_ = reinterpret_cast<const ElfW(Rela) *>(bias + d->d_un.d_ptr);
                 break;
             case DT_RELASZ:
-                rela_count_ = d->d_un.d_val / sizeof(ElfW(Rela));
+                rela_size = d->d_un.d_val;
+                break;
+            case DT_RELAENT:
+                relaent = d->d_un.d_val;
                 break;
             case DT_REL:
                 rel_ = reinterpret_cast<const ElfW(Rel) *>(bias + d->d_un.d_ptr);
                 break;
             case DT_RELSZ:
-                rel_count_ = d->d_un.d_val / sizeof(ElfW(Rel));
+                rel_size = d->d_un.d_val;
+                break;
+            case DT_RELENT:
+                relent = d->d_un.d_val;
                 break;
             case DT_JMPREL:
                 plt_rel_ = reinterpret_cast<const uint8_t *>(bias + d->d_un.d_ptr);
@@ -358,7 +468,11 @@ bool Image::ParseDynamic(LoadError *err) {
                 break;
             case DT_RELRSZ:
             case DT_ANDROID_RELRSZ:
-                relr_count_ = d->d_un.d_val / sizeof(ElfW(Relr));
+                relr_size = d->d_un.d_val;
+                break;
+            case DT_RELRENT:
+            case DT_ANDROID_RELRENT:
+                relrent = d->d_un.d_val;
                 break;
             case DT_INIT:
                 init_func_ = reinterpret_cast<void (*)()>(bias + d->d_un.d_ptr);
@@ -370,13 +484,13 @@ bool Image::ParseDynamic(LoadError *err) {
                 init_array_ = reinterpret_cast<ElfW(Addr) *>(bias + d->d_un.d_ptr);
                 break;
             case DT_INIT_ARRAYSZ:
-                init_array_count_ = d->d_un.d_val / sizeof(ElfW(Addr));
+                init_array_size = d->d_un.d_val;
                 break;
             case DT_FINI_ARRAY:
                 fini_array_ = reinterpret_cast<ElfW(Addr) *>(bias + d->d_un.d_ptr);
                 break;
             case DT_FINI_ARRAYSZ:
-                fini_array_count_ = d->d_un.d_val / sizeof(ElfW(Addr));
+                fini_array_size = d->d_un.d_val;
                 break;
             case DT_FLAGS:
                 if (d->d_un.d_val & DF_BIND_NOW) bind_now_ = true;
@@ -394,8 +508,7 @@ bool Image::ParseDynamic(LoadError *err) {
                 *err = LoadError::kUnsupported;
                 return false;
             case DT_NEEDED:
-                // Resolved after strtab is known; record the offset for now by
-                // stashing the string pointer below.
+                // Resolved after strtab is validated below.
                 break;
             default:
                 break;
@@ -407,32 +520,191 @@ bool Image::ParseDynamic(LoadError *err) {
         *err = LoadError::kError;
         return false;
     }
+    if (!InMappedRange(reinterpret_cast<uintptr_t>(strtab_), strsz_ > 0 ? strsz_ : 1) ||
+        !InMappedRange(reinterpret_cast<uintptr_t>(symtab_), sizeof(ElfW(Sym)))) {
+        LOGE("linker: %s strtab/symtab out of mapped range", name_.c_str());
+        *err = LoadError::kError;
+        return false;
+    }
+    if (syment != sizeof(ElfW(Sym))) {
+        LOGE("linker: %s invalid DT_SYMENT=%zu", name_.c_str(), syment);
+        *err = LoadError::kError;
+        return false;
+    }
+    if (rela_ != nullptr && rela_size > 0) {
+        if (relaent != sizeof(ElfW(Rela)) ||
+            !InMappedRange(reinterpret_cast<uintptr_t>(rela_), rela_size)) {
+            LOGE("linker: %s invalid DT_RELA table", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        rela_count_ = rela_size / sizeof(ElfW(Rela));
+    }
+    if (rel_ != nullptr && rel_size > 0) {
+        if (relent != sizeof(ElfW(Rel)) ||
+            !InMappedRange(reinterpret_cast<uintptr_t>(rel_), rel_size)) {
+            LOGE("linker: %s invalid DT_REL table", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        rel_count_ = rel_size / sizeof(ElfW(Rel));
+    }
+    if (plt_rel_ != nullptr && plt_rel_size_ > 0) {
+        if ((plt_rel_type != DT_REL && plt_rel_type != DT_RELA) ||
+            !InMappedRange(reinterpret_cast<uintptr_t>(plt_rel_), plt_rel_size_)) {
+            LOGE("linker: %s invalid DT_JMPREL/DT_PLTREL table", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+    }
+    if (android_rel_ != nullptr && android_rel_size_ > 0 &&
+        !InMappedRange(reinterpret_cast<uintptr_t>(android_rel_), android_rel_size_)) {
+        LOGE("linker: %s DT_ANDROID_REL[A] out of mapped range", name_.c_str());
+        *err = LoadError::kError;
+        return false;
+    }
+    if (relr_ != nullptr && relr_size > 0) {
+        if (relrent != sizeof(ElfW(Relr)) ||
+            !InMappedRange(reinterpret_cast<uintptr_t>(relr_), relr_size)) {
+            LOGE("linker: %s invalid DT_RELR table", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        relr_count_ = relr_size / sizeof(ElfW(Relr));
+    }
+    if ((init_func_ != nullptr && !InMappedRange(reinterpret_cast<uintptr_t>(init_func_), 1)) ||
+        (fini_func_ != nullptr && !InMappedRange(reinterpret_cast<uintptr_t>(fini_func_), 1))) {
+        LOGE("linker: %s DT_INIT/DT_FINI out of mapped range", name_.c_str());
+        *err = LoadError::kError;
+        return false;
+    }
+    if (init_array_ != nullptr && init_array_size > 0) {
+        if (!InMappedRange(reinterpret_cast<uintptr_t>(init_array_), init_array_size)) {
+            LOGE("linker: %s DT_INIT_ARRAY out of mapped range", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        init_array_count_ = init_array_size / sizeof(ElfW(Addr));
+    }
+    if (fini_array_ != nullptr && fini_array_size > 0) {
+        if (!InMappedRange(reinterpret_cast<uintptr_t>(fini_array_), fini_array_size)) {
+            LOGE("linker: %s DT_FINI_ARRAY out of mapped range", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        fini_array_count_ = fini_array_size / sizeof(ElfW(Addr));
+    }
 
     plt_is_rela_ = (plt_rel_type == DT_RELA);
 
-    // Derive the dynamic-symbol count for reverse (address -> symbol) lookup.
-    // sysv .hash stores it directly as nchain; GNU hash needs the max symbol
-    // index across buckets, then its chain walked to the terminator bit.
-    if (sysv_bucket_ != nullptr) {
-        dynsym_count_ = sysv_nchain_;
-    } else if (has_gnu_hash_ && gnu_nbucket_ > 0) {
+    // Validate hash tables and derive dynsym_count_.
+    if (gnu_hash_addr != 0) {
+        if (!InMappedRange(gnu_hash_addr, 4 * sizeof(uint32_t))) {
+            LOGE("linker: %s DT_GNU_HASH header out of mapped range", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        auto *h = reinterpret_cast<const uint32_t *>(gnu_hash_addr);
+        gnu_nbucket_ = h[0];
+        gnu_symndx_ = h[1];
+        gnu_maskwords_ = h[2];
+        gnu_shift2_ = h[3];
+        size_t bloom_bytes = 0;
+        size_t bucket_bytes = 0;
+        if (gnu_nbucket_ == 0 || gnu_maskwords_ == 0 || !std::has_single_bit(gnu_maskwords_) ||
+            __builtin_mul_overflow(static_cast<size_t>(gnu_maskwords_), sizeof(ElfW(Addr)),
+                                   &bloom_bytes) ||
+            __builtin_mul_overflow(gnu_nbucket_, sizeof(uint32_t), &bucket_bytes)) {
+            LOGE("linker: %s invalid DT_GNU_HASH parameters", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        const uintptr_t bloom_addr = gnu_hash_addr + 4 * sizeof(uint32_t);
+        const uintptr_t bucket_addr = bloom_addr + bloom_bytes;
+        const uintptr_t chain_base_addr = bucket_addr + bucket_bytes;
+        if (!InMappedRange(bloom_addr, bloom_bytes) || !InMappedRange(bucket_addr, bucket_bytes) ||
+            chain_base_addr > map_start_ + map_size_) {
+            LOGE("linker: %s DT_GNU_HASH tables out of mapped range", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        gnu_bloom_ = reinterpret_cast<const ElfW(Addr) *>(bloom_addr);
+        gnu_bucket_ = reinterpret_cast<const uint32_t *>(bucket_addr);
+        const auto *chain_base = reinterpret_cast<const uint32_t *>(chain_base_addr);
+        const size_t max_chains = (map_start_ + map_size_ - chain_base_addr) / sizeof(uint32_t);
+        gnu_chain_ = chain_base - gnu_symndx_;
+        has_gnu_hash_ = true;
+
         uint32_t max_idx = 0;
         for (size_t i = 0; i < gnu_nbucket_; i++) {
             if (gnu_bucket_[i] > max_idx) max_idx = gnu_bucket_[i];
         }
         if (max_idx >= gnu_symndx_) {
-            uint32_t idx = max_idx;
-            while ((gnu_chain_[idx] & 1) == 0) idx++;
-            dynsym_count_ = idx + 1;
+            size_t chain_off = static_cast<size_t>(max_idx - gnu_symndx_);
+            if (chain_off >= max_chains) {
+                LOGE("linker: %s DT_GNU_HASH bucket out of range", name_.c_str());
+                *err = LoadError::kError;
+                return false;
+            }
+            while ((chain_base[chain_off] & 1) == 0) {
+                chain_off++;
+                if (chain_off >= max_chains) {
+                    LOGE("linker: %s DT_GNU_HASH chain unterminated", name_.c_str());
+                    *err = LoadError::kError;
+                    return false;
+                }
+            }
+            dynsym_count_ = static_cast<size_t>(gnu_symndx_) + chain_off + 1;
         } else {
             dynsym_count_ = gnu_symndx_;
         }
     }
 
-    // Second pass for DT_NEEDED now that strtab_ is valid.
-    for (const ElfW(Dyn) *d = dynamic_; d->d_tag != DT_NULL; d++) {
-        if (d->d_tag == DT_NEEDED) {
-            needed_names_.emplace_back(strtab_ + d->d_un.d_val);
+    if (sysv_hash_addr != 0) {
+        if (!InMappedRange(sysv_hash_addr, 2 * sizeof(uint32_t))) {
+            LOGE("linker: %s DT_HASH header out of mapped range", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        auto *h = reinterpret_cast<const uint32_t *>(sysv_hash_addr);
+        sysv_nbucket_ = h[0];
+        sysv_nchain_ = h[1];
+        size_t total_words = 0;
+        size_t hash_bytes = 0;
+        if (__builtin_add_overflow(sysv_nbucket_, sysv_nchain_, &total_words) ||
+            __builtin_add_overflow(total_words, size_t{2}, &total_words) ||
+            __builtin_mul_overflow(total_words, sizeof(uint32_t), &hash_bytes) ||
+            !InMappedRange(sysv_hash_addr, hash_bytes)) {
+            LOGE("linker: %s DT_HASH table out of mapped range", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
+        sysv_bucket_ = h + 2;
+        sysv_chain_ = sysv_bucket_ + sysv_nbucket_;
+        if (dynsym_count_ == 0) {
+            dynsym_count_ = sysv_nchain_;
+        }
+    }
+
+    size_t symtab_bytes = 0;
+    if (dynsym_count_ > 0 &&
+        (__builtin_mul_overflow(dynsym_count_, sizeof(ElfW(Sym)), &symtab_bytes) ||
+         !InMappedRange(reinterpret_cast<uintptr_t>(symtab_), symtab_bytes))) {
+        LOGE("linker: %s symtab (%zu entries) out of mapped range", name_.c_str(), dynsym_count_);
+        *err = LoadError::kError;
+        return false;
+    }
+
+    // Second pass for DT_NEEDED now that strtab_ is validated.
+    for (size_t di = 0; di < dyn_count && dynamic_[di].d_tag != DT_NULL; ++di) {
+        if (dynamic_[di].d_tag == DT_NEEDED) {
+            const char *needed = StrtabString(dynamic_[di].d_un.d_val);
+            if (needed == nullptr) {
+                LOGE("linker: %s invalid DT_NEEDED string offset", name_.c_str());
+                *err = LoadError::kError;
+                return false;
+            }
+            needed_names_.emplace_back(needed);
         }
     }
 
@@ -464,41 +736,53 @@ static uint32_t SysvHash(const char *name) {
 
 // Find an exported, defined symbol by name. Returns the Sym or nullptr.
 static const ElfW(Sym) *
-    LookupInImage(const ElfW(Sym) * symtab, const char *strtab, const char *name,
-                  bool has_gnu, const uint32_t *gnu_bucket, const uint32_t *gnu_chain,
-                  size_t gnu_nbucket, uint32_t gnu_symndx, uint32_t gnu_maskwords,
-                  uint32_t gnu_shift2, const ElfW(Addr) *gnu_bloom, const uint32_t *sysv_bucket,
-                  const uint32_t *sysv_chain, size_t sysv_nbucket) {
-    if (name == nullptr) return nullptr;
+    LookupInImage(const ElfW(Sym) * symtab, size_t dynsym_count, const char *strtab,
+                  size_t strtab_limit, const char *name, bool has_gnu, const uint32_t *gnu_bucket,
+                  const uint32_t *gnu_chain, size_t gnu_nbucket, uint32_t gnu_symndx,
+                  uint32_t gnu_maskwords, uint32_t gnu_shift2, const ElfW(Addr) *gnu_bloom,
+                  const uint32_t *sysv_bucket, const uint32_t *sysv_chain, size_t sysv_nbucket,
+                  size_t sysv_nchain) {
+    if (name == nullptr || dynsym_count == 0) return nullptr;
+    auto matches_name = [&](const ElfW(Sym) *s) -> bool {
+        if (s->st_name >= strtab_limit) return false;
+        const char *cand = strtab + s->st_name;
+        if (memchr(cand, '\0', strtab_limit - s->st_name) == nullptr) return false;
+        return strcmp(cand, name) == 0;
+    };
+
     if (has_gnu) {
         if (gnu_maskwords == 0 || gnu_nbucket == 0) return nullptr;
         uint32_t hash = GnuHash(name);
         constexpr uint32_t kBits = sizeof(ElfW(Addr)) * 8;
-        ElfW(Addr) word = gnu_bloom[(hash / kBits) % gnu_maskwords];
+        ElfW(Addr) word = gnu_bloom[(hash / kBits) & (gnu_maskwords - 1)];
         ElfW(Addr) mask = (static_cast<ElfW(Addr)>(1) << (hash % kBits)) |
                           (static_cast<ElfW(Addr)>(1) << ((hash >> gnu_shift2) % kBits));
         if ((word & mask) != mask) return nullptr;
 
         uint32_t n = gnu_bucket[hash % gnu_nbucket];
         if (n < gnu_symndx) return nullptr;
-        do {
+        while (n < dynsym_count) {
             if ((gnu_chain[n] | 1) == (hash | 1)) {
                 const ElfW(Sym) *s = &symtab[n];
                 if (s->st_shndx != SHN_UNDEF && ELF_ST_BIND(s->st_info) != STB_LOCAL &&
-                    strcmp(strtab + s->st_name, name) == 0) {
+                    matches_name(s)) {
                     return s;
                 }
             }
-        } while ((gnu_chain[n++] & 1) == 0);
+            if ((gnu_chain[n++] & 1) != 0) break;
+        }
         return nullptr;
     }
 
-    if (sysv_bucket != nullptr && sysv_nbucket > 0) {
+    if (sysv_bucket != nullptr && sysv_nbucket > 0 && sysv_nchain > 0) {
         uint32_t hash = SysvHash(name);
-        for (uint32_t n = sysv_bucket[hash % sysv_nbucket]; n != 0; n = sysv_chain[n]) {
+        size_t steps = 0;
+        for (uint32_t n = sysv_bucket[hash % sysv_nbucket];
+             n != 0 && n < sysv_nchain && n < dynsym_count && steps < sysv_nchain;
+             n = sysv_chain[n], ++steps) {
             const ElfW(Sym) *s = &symtab[n];
             if (s->st_shndx != SHN_UNDEF && ELF_ST_BIND(s->st_info) != STB_LOCAL &&
-                strcmp(strtab + s->st_name, name) == 0) {
+                matches_name(s)) {
                 return s;
             }
         }
@@ -507,9 +791,12 @@ static const ElfW(Sym) *
 }
 
 void *Image::Symbol(const char *name) const {
+    const size_t strtab_limit =
+        (strsz_ > 0) ? strsz_ : (map_start_ + map_size_ - reinterpret_cast<uintptr_t>(strtab_));
     const ElfW(Sym) *s = LookupInImage(
-        symtab_, strtab_, name, has_gnu_hash_, gnu_bucket_, gnu_chain_, gnu_nbucket_, gnu_symndx_,
-        gnu_maskwords_, gnu_shift2_, gnu_bloom_, sysv_bucket_, sysv_chain_, sysv_nbucket_);
+        symtab_, dynsym_count_, strtab_, strtab_limit, name, has_gnu_hash_, gnu_bucket_, gnu_chain_,
+        gnu_nbucket_, gnu_symndx_, gnu_maskwords_, gnu_shift2_, gnu_bloom_, sysv_bucket_,
+        sysv_chain_, sysv_nbucket_, sysv_nchain_);
     if (s == nullptr) return nullptr;
     ElfW(Addr) addr = load_bias_ + s->st_value;
     // Mirror dlsym: an exported ifunc resolves to the address its resolver picks.
@@ -538,10 +825,13 @@ const char *Image::AddrToSym(const void *addr, void **out_saddr) const {
         if (t == STT_FUNC || t == STT_GNU_IFUNC) sym_val &= ~static_cast<ElfW(Addr)>(1);
 #endif
         if (sym_val > target) continue;                               // symbol starts after addr
+        if (s.st_size != 0 && (target - sym_val) >= s.st_size) continue;  // past symbol end
         if (best_name != nullptr && sym_val < best_val) continue;     // farther back
+        const char *sym_name = StrtabString(s.st_name);
+        if (sym_name == nullptr) continue;
         best_val = sym_val;
         best_raw_val = s.st_value;
-        best_name = strtab_ + s.st_name;
+        best_name = sym_name;
     }
     if (best_name == nullptr) return nullptr;
     if (out_saddr != nullptr) *out_saddr = reinterpret_cast<void *>(load_bias_ + best_raw_val);
@@ -592,6 +882,13 @@ bool Image::Relocate(LoadError *err) {
         needed_handles_.push_back(h);
     }
 
+    struct PendingIfunc {
+        ElfW(Addr) *where;
+        uintptr_t resolver;
+        int64_t addend;
+    };
+    std::vector<PendingIfunc> pending_ifuncs;
+
     bool ok = true;
 
     auto apply = [&](ElfW(Addr) offset, uint64_t info, int64_t addend, bool has_explicit_addend) {
@@ -618,7 +915,10 @@ bool Image::Relocate(LoadError *err) {
             return;
         }
 
-        if (!has_explicit_addend && type != RELOC_JUMP_SLOT) {
+        // On REL targets (ARM32/i386), JUMP_SLOT and GLOB_DAT resolve to S only (no
+        // implicit addend in *where), whereas ABS/RELATIVE/IRELATIVE carry an in-place
+        // addend. RELA targets (ARM64/x86_64/RISC-V) always supply an explicit r_addend.
+        if (!has_explicit_addend && type != RELOC_JUMP_SLOT && type != RELOC_GLOB_DAT) {
             addend = static_cast<int64_t>(static_cast<intptr_t>(*where));
         }
 
@@ -627,25 +927,42 @@ bool Image::Relocate(LoadError *err) {
             return;
         }
         if (type == RELOC_IRELATIVE) {
-            *where = CallIfuncResolver(load_bias_ + addend);
+            pending_ifuncs.push_back(
+                PendingIfunc{where, static_cast<uintptr_t>(load_bias_ + addend), 0});
             return;
         }
 
         // Symbol-based relocation. Per ELF spec, symbol index 0 (STN_UNDEF) resolves to 0.
         ElfW(Addr) value = 0;
+        bool is_local_ifunc = false;
         if (sym != 0) {
+            if (sym >= dynsym_count_) {
+                LOGE("linker: %s symbol index %u out of range (dynsym_count=%zu)", name_.c_str(),
+                     sym, dynsym_count_);
+                *err = LoadError::kError;
+                ok = false;
+                return;
+            }
             const ElfW(Sym) *s = &symtab_[sym];
-            const char *sym_name = strtab_ + s->st_name;
 
             if (s->st_shndx != SHN_UNDEF) {
                 // Defined in this module (local or global): resolve module-first to
-                // our own definition. For an ifunc, st_value is the resolver — call
-                // it, as bionic does for the relocating object.
+                // our own definition. For an ifunc, st_value is the resolver — defer
+                // calling it until all non-IFUNC relocations complete.
                 value = load_bias_ + s->st_value;
-                if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC) value = CallIfuncResolver(value);
+                if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC) {
+                    is_local_ifunc = true;
+                }
             } else {
                 // Undefined here: resolve externally. dlsym already runs an ifunc
                 // resolver, so nothing extra to do for those.
+                const char *sym_name = StrtabString(s->st_name);
+                if (sym_name == nullptr) {
+                    LOGE("linker: %s invalid symbol name offset %u", name_.c_str(), s->st_name);
+                    *err = LoadError::kError;
+                    ok = false;
+                    return;
+                }
                 bool weak_undef = false;
                 void *resolved = ResolveSymbol(sym_name, &weak_undef);
                 if (resolved == nullptr) {
@@ -667,14 +984,28 @@ bool Image::Relocate(LoadError *err) {
             case RELOC_JUMP_SLOT:
                 // S only: on REL targets the in-place value is a PLT stub, not
                 // an addend; on RELA targets the addend is 0.
-                *where = value;
+                if (is_local_ifunc) {
+                    pending_ifuncs.push_back(PendingIfunc{where, static_cast<uintptr_t>(value), 0});
+                } else {
+                    *where = value;
+                }
                 break;
             case RELOC_GLOB_DAT:
-                *where = value + addend;
+                if (is_local_ifunc) {
+                    pending_ifuncs.push_back(
+                        PendingIfunc{where, static_cast<uintptr_t>(value), addend});
+                } else {
+                    *where = value + addend;
+                }
                 break;
 #if (RELOC_ABS) != (RELOC_GLOB_DAT)
             case RELOC_ABS:
-                *where = value + addend;
+                if (is_local_ifunc) {
+                    pending_ifuncs.push_back(
+                        PendingIfunc{where, static_cast<uintptr_t>(value), addend});
+                } else {
+                    *where = value + addend;
+                }
                 break;
 #endif
             default:
@@ -687,16 +1018,21 @@ bool Image::Relocate(LoadError *err) {
 
     // RELR first (relative-only, cheapest).
     if (relr_ != nullptr && relr_count_ > 0) {
-        ForEachRelr(relr_, relr_count_, load_bias_, [&](ElfW(Addr) *w) {
-            auto wa = reinterpret_cast<uintptr_t>(w);
-            if (wa < map_start_ || wa > map_start_ + map_size_ - sizeof(ElfW(Addr))) {
-                LOGE("linker: %s RELR target %p out of mapped range", name_.c_str(), w);
-                *err = LoadError::kError;
-                ok = false;
-                return;
-            }
-            *w += load_bias_;
-        });
+        if (!ForEachRelr(relr_, relr_count_, load_bias_, [&](ElfW(Addr) *w) {
+                if (!ok) return;
+                auto wa = reinterpret_cast<uintptr_t>(w);
+                if (!InMappedRange(wa, sizeof(ElfW(Addr)))) {
+                    LOGE("linker: %s RELR target %p out of mapped range", name_.c_str(), w);
+                    *err = LoadError::kError;
+                    ok = false;
+                    return;
+                }
+                *w += load_bias_;
+            })) {
+            LOGE("linker: %s malformed RELR table", name_.c_str());
+            *err = LoadError::kError;
+            return false;
+        }
         if (!ok) return false;
     }
 
@@ -740,6 +1076,16 @@ bool Image::Relocate(LoadError *err) {
         }
     }
 
+    // Run deferred IRELATIVE and local STT_GNU_IFUNC resolvers only after all
+    // non-IFUNC relocations (RELR -> APS2 -> RELA -> REL -> JMPREL) have
+    // populated the image's GOT/data pointers.
+    if (ok) {
+        for (const auto &entry : pending_ifuncs) {
+            *entry.where =
+                CallIfuncResolver(entry.resolver) + static_cast<ElfW(Addr)>(entry.addend);
+        }
+    }
+
     return ok;
 }
 
@@ -755,6 +1101,9 @@ bool Image::SetSegmentProtections() {
     // running on 16 KiB page kernels retain both execute and write permissions
     // on shared boundary pages instead of stripping PROT_EXEC.
     std::vector<int> page_prots(num_pages, -1);
+#if defined(__aarch64__)
+    const bool use_bti = wants_bti_ && ((GetAarch64Hwcap().hwcap2 & HWCAP2_BTI) != 0);
+#endif
 
     for (size_t i = 0; i < phnum_; i++) {
         if (phdr_[i].p_type != PT_LOAD || phdr_[i].p_memsz == 0) continue;
@@ -763,10 +1112,10 @@ bool Image::SetSegmentProtections() {
         if (start < map_start_ || end > map_start_ + map_size_) return false;
         int prot = ToProt(phdr_[i].p_flags);
 #if defined(__aarch64__)
-        // Enforce BTI on executable segments only when the module advertised it
-        // (GNU_PROPERTY_AARCH64_FEATURE_1_BTI); adding PROT_BTI to code without
-        // landing pads would fault indirect branches into it.
-        if (wants_bti_ && (prot & PROT_EXEC)) prot |= PROT_BTI;
+        // Enforce BTI on executable segments only when both the CPU supports BTI
+        // and the module advertised it (GNU_PROPERTY_AARCH64_FEATURE_1_BTI);
+        // adding PROT_BTI to code without landing pads would fault indirect branches.
+        if (use_bti && (prot & PROT_EXEC)) prot |= PROT_BTI;
 #endif
         size_t first_pg = (start - map_start_) / pg;
         size_t last_pg = (end - map_start_) / pg;
@@ -793,6 +1142,10 @@ bool Image::SetSegmentProtections() {
                 if (mprotect(reinterpret_cast<void *>(start), len, fallback_prot) == 0) {
                     LOGW("linker: %s PROT_BTI rejected for segment at %p, continuing without it",
                          name_.c_str(), reinterpret_cast<void *>(start));
+                    if (fallback_prot & PROT_EXEC) {
+                        __builtin___clear_cache(reinterpret_cast<char *>(start),
+                                                reinterpret_cast<char *>(start + len));
+                    }
                     p = run_end;
                     continue;
                 }
@@ -801,6 +1154,10 @@ bool Image::SetSegmentProtections() {
             LOGE("linker: %s mprotect(%p, %zu, 0x%x) failed: %s", name_.c_str(),
                  reinterpret_cast<void *>(start), len, prot, strerror(errno));
             return false;
+        }
+        if (prot & PROT_EXEC) {
+            __builtin___clear_cache(reinterpret_cast<char *>(start),
+                                    reinterpret_cast<char *>(start + len));
         }
         p = run_end;
     }
@@ -865,16 +1222,6 @@ void Image::ApplyRelro() {
         }
         flush_run();
     }
-
-    // Clear cache per PT_LOAD segment, not over [map_start_, map_start_ +
-    // map_size_) as a whole: that whole-reservation span can include padding
-    // between segments that was never covered by any PT_LOAD.
-    for (size_t i = 0; i < phnum_; i++) {
-        if (phdr_[i].p_type != PT_LOAD || phdr_[i].p_memsz == 0) continue;
-        uintptr_t start = load_bias_ + PageStart(phdr_[i].p_vaddr, pg);
-        uintptr_t end = load_bias_ + PageEnd(phdr_[i].p_vaddr + phdr_[i].p_memsz, pg);
-        __builtin___clear_cache(reinterpret_cast<char *>(start), reinterpret_cast<char *>(end));
-    }
 }
 
 void Image::CallConstructors() {
@@ -887,8 +1234,37 @@ void Image::CallConstructors() {
     }
 }
 
+void Image::RegisterAtExit(void (*fn)(void *), void *arg, void *dso) {
+    if (fn == nullptr) return;
+    std::lock_guard<std::mutex> lk(atexit_lock_);
+    atexit_entries_.push_back(AtExitEntry{fn, arg, dso});
+}
+
+void Image::RunAtExitHandlers(void *dso) {
+    for (;;) {
+        AtExitEntry entry{nullptr, nullptr, nullptr};
+        {
+            std::lock_guard<std::mutex> lk(atexit_lock_);
+            auto it = atexit_entries_.end();
+            while (it != atexit_entries_.begin()) {
+                --it;
+                if (dso == nullptr || it->dso == dso) {
+                    entry = *it;
+                    atexit_entries_.erase(it);
+                    break;
+                }
+            }
+        }
+        if (entry.fn == nullptr) break;
+        entry.fn(entry.arg);
+    }
+}
+
 void Image::CallDestructors() {
     if (!constructors_called_) return;
+    // Run per-image __cxa_atexit handlers in LIFO order (unlocked) before
+    // .fini_array and .fini, matching Bionic's dlclose() teardown order.
+    RunAtExitHandlers(nullptr);
     for (size_t i = fini_array_count_; i > 0; i--) {
         auto fn = reinterpret_cast<void (*)()>(fini_array_[i - 1]);
         if (fn != nullptr && fn != reinterpret_cast<void (*)()>(-1)) fn();
@@ -948,12 +1324,20 @@ Image *Image::Load(int fd, const char *name, bool anonymous, LoadError *err) {
         return nullptr;  // ~Image unmaps whatever was mapped.
     }
 
-    // Final protections (text R-X) BEFORE relocation, so ifunc resolvers the
-    // relocation pass may call are executable; then relocate, then seal RELRO.
+    // Final protections (text R-X + I-cache flush) BEFORE relocation, so ifunc
+    // resolvers the relocation pass may call are executable and coherent.
     if (!img->SetSegmentProtections()) {
         *err = LoadError::kError;
         return nullptr;
     }
+
+    // Register in the CFI shadow before Relocate() so any cross-DSO CFI
+    // indirect call back into this image (from IFUNC resolvers or .init_array)
+    // succeeds, and strictly pair with unregister_cfi_unchecked() in ~Image()
+    // via cfi_registered_.
+    register_cfi_unchecked(img->map_start_, img->map_size_);
+    img->cfi_registered_ = true;
+
     if (!img->Relocate(err)) {
         return nullptr;
     }
@@ -977,6 +1361,9 @@ Image::~Image() {
         if (h != nullptr) dlclose(h);
     }
     if (map_start_ != 0 && map_size_ != 0) {
+        if (cfi_registered_) {
+            unregister_cfi_unchecked(map_start_, map_size_);
+        }
         munmap(reinterpret_cast<void *>(map_start_), map_size_);
     }
 }
@@ -991,8 +1378,9 @@ void *Dlopen(int fd, const char *name, bool anonymous, LoadError *err) {
     return img;
 }
 
-void *Dlsym(void *handle, const char *name) {
-    if (handle == nullptr || name == nullptr) return nullptr;
+void *TryDlsym(void *handle, const char *name, bool *found) {
+    if (found != nullptr) *found = false;
+    if (handle == nullptr) return nullptr;
     std::shared_ptr<Image> pinned;
     {
         auto &reg = Registry();
@@ -1005,10 +1393,13 @@ void *Dlsym(void *handle, const char *name) {
         }
     }
     if (!pinned) return nullptr;
+    if (found != nullptr) *found = true;
+    if (name == nullptr) return nullptr;
     return pinned->Symbol(name);
 }
 
-bool Dlclose(void *handle) {
+bool TryDlclose(void *handle, bool *found) {
+    if (found != nullptr) *found = false;
     if (handle == nullptr) return false;
     std::shared_ptr<Image> dying;
     {
@@ -1016,6 +1407,13 @@ bool Dlclose(void *handle) {
         std::lock_guard<std::mutex> lk(reg.lock);
         for (auto it = reg.images.begin(); it != reg.images.end(); ++it) {
             if (it->get() == handle) {
+                if (found != nullptr) *found = true;
+                const size_t pending_tls = (*it)->ActiveTlsDtors();
+                if (pending_tls > 0) {
+                    LOGW("linker: refusing dlclose(%s) with %zu active thread-local dtors",
+                         (*it)->name().c_str(), pending_tls);
+                    return false;
+                }
                 dying = std::move(*it);
                 reg.images.erase(it);
                 break;
@@ -1023,6 +1421,16 @@ bool Dlclose(void *handle) {
         }
     }
     return dying != nullptr;
+}
+
+void *Dlsym(void *handle, const char *name) {
+    bool found = false;
+    return TryDlsym(handle, name, &found);
+}
+
+bool Dlclose(void *handle) {
+    bool found = false;
+    return TryDlclose(handle, &found);
 }
 
 bool IsOurHandle(void *handle) {

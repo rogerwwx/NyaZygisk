@@ -86,19 +86,20 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
         return 1;
     case TraceMode::STANDALONE:
         if (!hook_entry(addr, size)) return 0;
+        static_cast<void>(zygiskd::InitSharedMemory());
         send_seccomp_event_if_needed();
         // Load Zygisk Next modules matching current process
         zn::loadAllModules();
         // A zygote caught at its entry point runs these itself on the way up. One that
         // was already running is past that point, so drive them here.
         if (!trigger_zygote_hooks()) return 0;
-        if (g_hook != nullptr && !g_hook->mount_ns_cached &&
-            zygiskd::CacheMountNamespace(getpid())) {
-            g_hook->mount_ns_cached = true;
+        if (g_hook != nullptr) {
+            static_cast<void>(g_hook->cache_clean_mount_namespace());
         }
         return 1;
     default:
         if (!hook_entry(addr, size)) return 0;
+        static_cast<void>(zygiskd::InitSharedMemory());
         send_seccomp_event_if_needed();
         // Load Zygisk Next modules matching current process
         zn::loadAllModules();
@@ -120,6 +121,7 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode, uint32_t co
  *             the handler was registered while we have actually blocked it.
  */
 extern "C" int __cxa_atexit(void (*func)(void*), void* arg, void* dso) {
+#if !defined(NDEBUG) && !defined(ZYGISK_INJECTOR_NO_LOG)
     // Dl_info will be filled with information about the library
     // containing the function pointer 'func'.
     Dl_info info;
@@ -137,6 +139,11 @@ extern "C" int __cxa_atexit(void (*func)(void*), void* arg, void* dso) {
         // dladdr() failed. We can still log the raw pointer.
         LOGV("atexit registration BLOCKED for function at %p without library information).", func);
     }
+#else
+    (void) func;
+    (void) arg;
+    (void) dso;
+#endif
 
     return 0;
 }

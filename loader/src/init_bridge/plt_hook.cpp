@@ -388,7 +388,8 @@ MappedElf *find_elf_by_bias(MapsSnapshot &snap, uintptr_t bias) {
 }
 
 void try_add_elf_from_header(MapsSnapshot &snap, uintptr_t start, uintptr_t end, const char *path) {
-    if (snap.elf_count >= kMaxMappedElfs) return;
+    // Reserve the final slot for identify_main_executable() so non-main mappings cannot crowd it out.
+    if (snap.elf_count >= kMaxMappedElfs - 1) return;
     if (end <= start || (end - start) < sizeof(SB_ELFW(Ehdr))) return;
     const size_t map_size = static_cast<size_t>(end - start);
     if (!is_range_readable(snap, start, sizeof(SB_ELFW(Ehdr)))) return;
@@ -533,7 +534,7 @@ bool build_maps_snapshot(MapsSnapshot &snap) {
                         if (perms[2] == 'x') prot |= PROT_EXEC;
                         insert_vma_sorted(snap, start, end, prot);
 
-                        if ((prot & PROT_READ) != 0 && cand_count < kMaxMappedElfs &&
+                        if ((prot & PROT_READ) != 0 && cand_count < kMaxMappedElfs - 1 &&
                             end > start && (end - start) >= sizeof(SB_ELFW(Ehdr))) {
                             uintptr_t file_off = 0;
                             if (parse_hex_uintptr(perms + 5, &p, file_off) == 0 && file_off == 0 &&
@@ -564,10 +565,20 @@ bool build_maps_snapshot(MapsSnapshot &snap) {
                                     }
                                     if (pathname[0] == '/' && strncmp(pathname, "/memfd:", 7) != 0 &&
                                         strncmp(pathname, "/dev/", 5) != 0) {
-                                        auto &cand = g_candidates[cand_count++];
-                                        cand.start = start;
-                                        cand.end = end;
-                                        copy_truncated(cand.path, pathname);
+                                        constexpr unsigned char kExpectedClass =
+                                            (sizeof(void *) == 8) ? ELFCLASS64 : ELFCLASS32;
+                                        const auto *ident =
+                                            reinterpret_cast<const unsigned char *>(start);
+                                        if (ident[EI_MAG0] == ELFMAG0 &&
+                                            ident[EI_MAG1] == ELFMAG1 &&
+                                            ident[EI_MAG2] == ELFMAG2 &&
+                                            ident[EI_MAG3] == ELFMAG3 &&
+                                            ident[EI_CLASS] == kExpectedClass) {
+                                            auto &cand = g_candidates[cand_count++];
+                                            cand.start = start;
+                                            cand.end = end;
+                                            copy_truncated(cand.path, pathname);
+                                        }
                                     }
                                 }
                             }
@@ -1324,8 +1335,9 @@ bool install_plt_hooks(uintptr_t self_base, size_t self_size, HookSpec *specs, s
     return !summary.slot_table_overflow && g_patched_count > 0;
 }
 
-void rollback_plt_hooks() {
+bool rollback_plt_hooks() {
     const size_t pg_sz = get_page_size();
+    bool all_ok = true;
     while (g_patched_count > 0) {
         const auto &entry = g_patched[--g_patched_count];
         const bool need_mprotect = (entry.orig_prot & PROT_WRITE) == 0;
@@ -1337,8 +1349,11 @@ void rollback_plt_hooks() {
                 (void) syscall(SYS_mprotect, reinterpret_cast<void *>(entry.page), pg_sz,
                                entry.orig_prot);
             }
+        } else {
+            all_ok = false;
         }
     }
+    return all_ok;
 }
 
 }  // namespace init_bridge

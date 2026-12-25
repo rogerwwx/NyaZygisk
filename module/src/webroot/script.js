@@ -1,290 +1,53 @@
 const PROP_PATH = "/data/system_de/0/.nz/module.prop";
 const CONFIG_PATH = "/data/system_de/0/.nz/config.prop";
 const CONFIG_DIR = "/data/system_de/0/.nz";
+const MODULE_BIN_DIR = "/data/adb/modules/zygisksu/bin";
 const PACKAGES_LIST_PATH = "/data/system/packages.list";
 const MODULE_MARKER = "@@NZMOD@@ ";
 const LANG_STORAGE_KEY = "nyazygisk.lang";
 const PENDING_STORAGE_KEY = "nyazygisk.pending_restart";
 const GOOD_STATUSES = new Set(["running", "injected", "tracing", "agent"]);
 const BAD_STATUSES = new Set(["stopped", "exited", "crashed", "not_injected"]);
+const ALLOWED_CONFIG_KEYS = new Set([
+  "anonymous_memory",
+  "custom_linker",
+  "init_agent",
+  "plt_engine",
+  "exclude_apps",
+  "exclude_unmount",
+]);
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 const ALLOWED_EXTERNAL_URLS = new Set([
   "https://t.me/nyazygisk",
   "https://github.com/HSSkyBoy/NyaZygisk",
 ]);
 
-const I18N = {
-  en: {
-    language: "Language",
-    tabs: "Tabs",
-    tab_overview: "Overview",
-    tab_apps: "Exclusion",
-    tab_settings: "Settings",
-    info: "Device & environment",
-    modules: "Active modules",
-    settings: "Settings",
-    settings_hint: "Runtime hiding, hooking engine, diagnostics, and links.",
-    section_runtime: "Runtime & hiding",
-    section_preferences: "Preferences",
-    section_diagnostics: "Diagnostics",
-    section_community: "Community & about",
-    monitor: "Monitor",
-    zygote: "Zygote",
-    daemon: "Daemon",
-    root: "Root",
-    rom: "System",
-    kernel: "Kernel",
-    sdk: "Android SDK",
-    abi: "ABI",
-    running: "Running",
-    tracing: "Tracing",
-    agent: "Bridge",
-    stopped: "Stopped",
-    exited: "Exited",
-    injected: "Injected",
-    not_injected: "Not injected",
-    crashed: "Crashed",
-    unknown: "Unknown",
-    status_ok: "All systems working",
-    status_ok_hint: "Every component is injected and running",
-    status_ok_agent_hint: "Injected and running; monitoring init via socket bridge",
-    status_warn: "Partially working",
-    status_warn_hint: "Some components are not running; modules may not load",
-    status_down: "Not working",
-    status_down_hint: "Zygisk is not active. Try rebooting the device",
-    status_unknown: "Status unknown",
-    status_unknown_hint: "The current status could not be read",
-    reload: "Reload",
-    modules_none: "No active Zygisk modules",
-    target: "Target",
-    by_author: "by",
-    reloaded: "Reloaded",
-    saved: "Saved",
-    copied: "Copied",
-    diag_copied: "Diagnostic summary copied",
-    link_copied: "Link copied",
-    copy_failed: "Copy failed",
-    open_failed: "Unable to open link; copied to clipboard",
-    load_failed: "Failed to read module status",
-    save_failed: "Failed to save setting",
-    bridge_missing: "No supported WebUI bridge detected",
-    anonymous_memory: "Anonymous memory",
-    anonymous_memory_hint: "Hide module mappings after specialization",
-    custom_linker: "Custom linker",
-    experimental: "Beta",
-    custom_linker_hint: "Load modules without the system linker",
-    init_agent: "Init lifecycle bridge",
-    init_agent_hint: "Monitor init exec/wait via socket bridge (default; disable to fall back to ptrace on next boot)",
-    plt_engine: "PLT hook engine",
-    plt_engine_hint: "Hook implementation for ZN modules",
-    copy_diag: "Diagnostics",
-    copy_diag_title: "Copy diagnostic summary",
-    copy_diag_hint: "Copy version, environment, status, settings, and active modules for issue reports",
-    telegram_channel: "Telegram Channel",
-    telegram_hint: "Releases, announcements, and community updates",
-    github_repo: "GitHub Repository",
-    github_hint: "Open-source code (GPL-3.0) and issue tracker",
-    copy_link: "Copy link",
-    app_exclude: "App exclusion",
-    app_exclude_hint: "Checked user apps load no Zygisk modules. System apps cannot be excluded. Changes take effect the next time the app starts.",
-    exclude_unmount: "Unmount for excluded apps",
-    exclude_unmount_hint: "Also hide module mounts, like the DenyList",
-    search_apps: "Search name or package",
-    clear_search: "Clear search",
-    user_apps: "User apps",
-    filter_all: "All",
-    filter_excluded: "Excluded",
-    apps_loading: "Loading apps…",
-    apps_failed: "Failed to list apps",
-    apps_none: "No user apps",
-    apps_no_match: "No matching apps",
-    pending_restart: "Restart app",
-    shared_uid: "Shares a UID with {n} other package(s); they switch together",
-    shared_uid_system: "Shares a UID with a system package and cannot be excluded",
-  },
-  "zh-Hant": {
-    language: "語言",
-    tabs: "分頁",
-    tab_overview: "總覽",
-    tab_apps: "應用排除",
-    tab_settings: "設定",
-    info: "裝置與環境",
-    modules: "已啟用模組",
-    settings: "設定",
-    settings_hint: "執行期隱蔽、Hook 引擎、診斷工具與官方連結。",
-    section_runtime: "執行期與隱蔽",
-    section_preferences: "偏好設定",
-    section_diagnostics: "診斷與除錯",
-    section_community: "社群與關於",
-    monitor: "監控",
-    zygote: "Zygote",
-    daemon: "守護程序",
-    root: "Root 方案",
-    rom: "系統",
-    kernel: "核心",
-    sdk: "Android SDK",
-    abi: "ABI",
-    running: "執行中",
-    tracing: "追蹤中",
-    agent: "橋接中",
-    stopped: "已停止",
-    exited: "已退出",
-    injected: "已注入",
-    not_injected: "未注入",
-    crashed: "已崩潰",
-    unknown: "未知",
-    status_ok: "運作正常",
-    status_ok_hint: "所有元件已注入並在執行",
-    status_ok_agent_hint: "所有元件已注入，正透過 Socket 橋接監控 init",
-    status_warn: "部分異常",
-    status_warn_hint: "有元件未在執行，模組可能無法載入",
-    status_down: "未運作",
-    status_down_hint: "Zygisk 未啟用，請嘗試重新開機",
-    status_unknown: "狀態未知",
-    status_unknown_hint: "無法讀取目前狀態",
-    reload: "重新整理",
-    modules_none: "沒有已啟用的 Zygisk 模組",
-    target: "目標",
-    by_author: "作者",
-    reloaded: "已重新整理",
-    saved: "已儲存",
-    copied: "已複製",
-    diag_copied: "已複製診斷摘要",
-    link_copied: "已複製連結",
-    copy_failed: "複製失敗",
-    open_failed: "無法開啟連結，已複製到剪貼簿",
-    load_failed: "讀取模組狀態失敗",
-    save_failed: "儲存設定失敗",
-    bridge_missing: "找不到支援的 WebUI bridge",
-    anonymous_memory: "匿名記憶體",
-    anonymous_memory_hint: "特化後隱藏模組的記憶體映射",
-    custom_linker: "自訂鏈接器",
-    experimental: "實驗性",
-    custom_linker_hint: "不經過系統鏈接器載入模組",
-    init_agent: "Init 生命週期橋接",
-    init_agent_hint: "透過 Socket 橋接監控 init 的 exec/wait（預設開啟；關閉後下次開機回退至 ptrace）",
-    plt_engine: "PLT Hook 引擎",
-    plt_engine_hint: "ZN 模組的 PLT Hook 實現",
-    copy_diag: "複製診斷",
-    copy_diag_title: "複製診斷摘要",
-    copy_diag_hint: "一鍵複製版本、環境、狀態、設定與已啟用模組，方便回報問題",
-    telegram_channel: "Telegram 頻道",
-    telegram_hint: "版本發佈、更新公告與社群交流",
-    github_repo: "GitHub 倉庫",
-    github_hint: "開源程式碼（GPL-3.0）與問題追蹤",
-    copy_link: "複製連結",
-    app_exclude: "應用排除",
-    app_exclude_hint: "勾選的使用者應用不載入任何 Zygisk 模組。系統應用無法排除；變更於該應用下次啟動時生效。",
-    exclude_unmount: "同時卸載模組掛載",
-    exclude_unmount_hint: "對已排除的應用隱藏模組掛載，效果同 DenyList",
-    search_apps: "搜尋名稱或套件名",
-    clear_search: "清除搜尋",
-    user_apps: "使用者應用",
-    filter_all: "全部",
-    filter_excluded: "已排除",
-    apps_loading: "正在載入應用…",
-    apps_failed: "無法取得應用清單",
-    apps_none: "沒有使用者應用",
-    apps_no_match: "沒有符合的應用",
-    pending_restart: "待重啟",
-    shared_uid: "與另外 {n} 個套件共用 UID，會一起切換",
-    shared_uid_system: "與系統套件共用 UID，無法排除",
-  },
-  "zh-Hans": {
-    language: "语言",
-    tabs: "标签页",
-    tab_overview: "概览",
-    tab_apps: "应用排除",
-    tab_settings: "设置",
-    info: "设备与环境",
-    modules: "已启用模块",
-    settings: "设置",
-    settings_hint: "运行时隐蔽、Hook 引擎、诊断工具与官方链接。",
-    section_runtime: "运行时与隐蔽",
-    section_preferences: "偏好设置",
-    section_diagnostics: "诊断与调试",
-    section_community: "社区与关于",
-    monitor: "监控",
-    zygote: "Zygote",
-    daemon: "守护进程",
-    root: "Root 方案",
-    rom: "系统",
-    kernel: "内核",
-    sdk: "Android SDK",
-    abi: "ABI",
-    running: "运行中",
-    tracing: "追踪中",
-    agent: "桥接中",
-    stopped: "已停止",
-    exited: "已退出",
-    injected: "已注入",
-    not_injected: "未注入",
-    crashed: "已崩溃",
-    unknown: "未知",
-    status_ok: "运行正常",
-    status_ok_hint: "所有组件已注入并在运行",
-    status_ok_agent_hint: "所有组件已注入，正通过 Socket 桥接监控 init",
-    status_warn: "部分异常",
-    status_warn_hint: "有组件未在运行，模块可能无法加载",
-    status_down: "未运行",
-    status_down_hint: "Zygisk 未启用，请尝试重启设备",
-    status_unknown: "状态未知",
-    status_unknown_hint: "无法读取当前状态",
-    reload: "刷新",
-    modules_none: "没有已启用的 Zygisk 模块",
-    target: "目标",
-    by_author: "作者",
-    reloaded: "已刷新",
-    saved: "已保存",
-    copied: "已复制",
-    diag_copied: "已复制诊断摘要",
-    link_copied: "已复制链接",
-    copy_failed: "复制失败",
-    open_failed: "无法打开链接，已复制到剪贴板",
-    load_failed: "读取模块状态失败",
-    save_failed: "保存设置失败",
-    bridge_missing: "找不到支持的 WebUI bridge",
-    anonymous_memory: "匿名内存",
-    anonymous_memory_hint: "特化后隐藏模块的内存映射",
-    custom_linker: "自定义链接器",
-    experimental: "实验性",
-    custom_linker_hint: "不经过系统链接器加载模块",
-    init_agent: "Init 生命周期桥接",
-    init_agent_hint: "通过 Socket 桥接监控 init 的 exec/wait（默认开启；关闭后下次开机回退至 ptrace）",
-    plt_engine: "PLT Hook 引擎",
-    plt_engine_hint: "ZN 模块的 PLT Hook 实现",
-    copy_diag: "复制诊断",
-    copy_diag_title: "复制诊断摘要",
-    copy_diag_hint: "一键复制版本、环境、状态、设置与已启用模块，方便反馈问题",
-    telegram_channel: "Telegram 频道",
-    telegram_hint: "版本发布、更新公告与社区交流",
-    github_repo: "GitHub 仓库",
-    github_hint: "开源代码（GPL-3.0）与问题追踪",
-    copy_link: "复制链接",
-    app_exclude: "应用排除",
-    app_exclude_hint: "勾选的用户应用不加载任何 Zygisk 模块。系统应用无法排除；更改在该应用下次启动时生效。",
-    exclude_unmount: "同时卸载模块挂载",
-    exclude_unmount_hint: "对已排除的应用隐藏模块挂载，效果同 DenyList",
-    search_apps: "搜索名称或包名",
-    clear_search: "清除搜索",
-    user_apps: "用户应用",
-    filter_all: "全部",
-    filter_excluded: "已排除",
-    apps_loading: "正在加载应用…",
-    apps_failed: "无法获取应用列表",
-    apps_none: "没有用户应用",
-    apps_no_match: "没有匹配的应用",
-    pending_restart: "待重启",
-    shared_uid: "与另外 {n} 个包共用 UID，会一起切换",
-    shared_uid_system: "与系统包共用 UID，无法排除",
-  },
-};
+const SUPPORTED_LOCALES = [
+  { code: "en", name: "English" },
+  { code: "zh-Hant", name: "繁體中文" },
+  { code: "zh-Hans", name: "简体中文" },
+  { code: "ja", name: "日本語" },
+  { code: "ko", name: "한국어" },
+  { code: "ru", name: "Русский" },
+  { code: "vi", name: "Tiếng Việt" },
+  { code: "id", name: "Bahasa Indonesia" },
+  { code: "es", name: "Español" },
+  { code: "fr", name: "Français" },
+  { code: "de", name: "Deutsch" },
+  { code: "tr", name: "Türkçe" },
+  { code: "uk", name: "Українська" },
+];
+const LOCALE_MAP = new Map(SUPPORTED_LOCALES.map((item) => [item.code, item]));
+const localeCache = new Map();
+const inFlightLocales = new Map();
 
-let currentLang = pickInitialLanguage();
+let langPref = pickInitialLangPref();
+let currentLang = resolveLang(langPref);
 let currentTab = "overview";
 let currentPltEngine = "yukiplt";
 let toastTimer = null;
 let refreshing = false;
+let refreshGeneration = 0;
 // Last successful status snapshot, kept so a language switch re-renders without a shell round trip.
 let snapshot = null;
 
@@ -316,17 +79,23 @@ let configWrite = Promise.resolve();
 
 const $ = (id) => document.getElementById(id);
 
-document.addEventListener("DOMContentLoaded", () => {
-  $("lang-select").addEventListener("click", (event) => {
-    const button = event.target.closest("button[data-lang]");
-    if (button && button.dataset.lang !== currentLang) {
-      currentLang = button.dataset.lang;
-      try {
-        localStorage.setItem(LANG_STORAGE_KEY, currentLang);
-      } catch (_) {
-        // Storage may be unavailable in some WebViews; the choice then lasts this session.
-      }
-      applyTranslations();
+document.addEventListener("DOMContentLoaded", async () => {
+  $("btn-lang").addEventListener("click", openLanguagePicker);
+  $("btn-lang-close").addEventListener("click", closeLanguagePicker);
+  $("lang-modal").addEventListener("click", (event) => {
+    if (event.target && event.target.dataset && event.target.dataset.closeModal === "true") {
+      closeLanguagePicker();
+    }
+  });
+  $("lang-list").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-lang-pref]");
+    if (button) {
+      selectLanguagePref(button.dataset.langPref);
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$("lang-modal").hidden) {
+      closeLanguagePicker();
     }
   });
 
@@ -424,29 +193,102 @@ document.addEventListener("DOMContentLoaded", () => {
 
   setTab(currentTab);
   syncSearchClear();
+  await ensureLocaleLoaded(currentLang);
   applyTranslations();
   refresh(false);
 });
 
-function pickInitialLanguage() {
-  try {
-    const stored = localStorage.getItem(LANG_STORAGE_KEY);
-    if (stored && I18N[stored]) {
-      return stored;
+function detectSystemLanguage() {
+  const candidates =
+    Array.isArray(navigator.languages) && navigator.languages.length
+      ? navigator.languages
+      : [navigator.language || "en"];
+  for (const raw of candidates) {
+    const tag = String(raw || "").trim().toLowerCase().replace(/_/g, "-");
+    if (!tag) continue;
+    if (tag.startsWith("zh")) {
+      return /(hant|tw|hk|mo)\b/.test(tag) ? "zh-Hant" : "zh-Hans";
     }
-  } catch (_) {
-    // Fall through to the browser language.
-  }
-  const language = navigator.language || "en";
-  if (language.startsWith("zh")) {
-    return /hans|cn|sg/i.test(language) ? "zh-Hans" : "zh-Hant";
+    const base = tag.split("-")[0];
+    if (base === "in" || base === "id") return "id";
+    if (LOCALE_MAP.has(base)) return base;
   }
   return "en";
 }
 
+function pickInitialLangPref() {
+  try {
+    const stored = localStorage.getItem(LANG_STORAGE_KEY);
+    if (stored === "auto" || (stored && LOCALE_MAP.has(stored))) {
+      return stored;
+    }
+  } catch (_) {
+    // Fall through to system language.
+  }
+  return "auto";
+}
+
+function resolveLang(pref) {
+  if (pref && pref !== "auto" && LOCALE_MAP.has(pref)) {
+    return pref;
+  }
+  return detectSystemLanguage();
+}
+
+async function loadLocale(code) {
+  if (!LOCALE_MAP.has(code)) {
+    return null;
+  }
+  if (localeCache.has(code)) {
+    return localeCache.get(code);
+  }
+  if (inFlightLocales.has(code)) {
+    return inFlightLocales.get(code);
+  }
+  const promise = (async () => {
+    try {
+      const response = await fetch(`./locales/${code}.json`, { cache: "no-cache" });
+      if (!response.ok) {
+        return null;
+      }
+      const data = await response.json();
+      if (data && typeof data === "object" && !Array.isArray(data)) {
+        localeCache.set(code, data);
+        return data;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      inFlightLocales.delete(code);
+    }
+  })();
+  inFlightLocales.set(code, promise);
+  return promise;
+}
+
+async function ensureLocaleLoaded(code) {
+  const tasks = [loadLocale("en")];
+  if (code && code !== "en") {
+    tasks.push(loadLocale(code));
+  }
+  await Promise.all(tasks);
+}
+
+function hasTranslation(key) {
+  const local = localeCache.get(currentLang);
+  if (local && local[key] !== undefined) return true;
+  const fallback = localeCache.get("en");
+  return Boolean(fallback && fallback[key] !== undefined);
+}
+
 function t(key, vars) {
-  const local = I18N[currentLang] || I18N.en;
-  let text = local[key] !== undefined ? local[key] : (I18N.en[key] !== undefined ? I18N.en[key] : key);
+  const local = localeCache.get(currentLang);
+  const fallback = localeCache.get("en");
+  let text =
+    local && local[key] !== undefined
+      ? local[key]
+      : (fallback && fallback[key] !== undefined ? fallback[key] : key);
   if (vars) {
     Object.keys(vars).forEach((name) => {
       text = text.replace(`{${name}}`, vars[name]);
@@ -455,20 +297,102 @@ function t(key, vars) {
   return text;
 }
 
+function updateLangButtonSummary() {
+  const current = $("v-lang-current");
+  if (!current) return;
+  const meta = LOCALE_MAP.get(currentLang) || LOCALE_MAP.get("en");
+  const nativeName = meta ? meta.name : currentLang;
+  const autoLabel = hasTranslation("lang_auto") ? t("lang_auto") : "Follow system";
+  current.textContent = langPref === "auto" ? `${autoLabel} · ${nativeName}` : nativeName;
+}
+
+function renderLanguagePicker() {
+  const list = $("lang-list");
+  if (!list) return;
+  const sysCode = detectSystemLanguage();
+  const sysMeta = LOCALE_MAP.get(sysCode) || LOCALE_MAP.get("en");
+  const autoLabel = hasTranslation("lang_auto") ? t("lang_auto") : "Follow system";
+  const checkSvg = '<svg class="lang-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+  const autoItem = `
+    <button type="button" class="lang-option full" role="radio" data-lang-pref="auto" aria-checked="${String(langPref === "auto")}">
+      <span class="lang-option-text">
+        <span class="lang-option-name">${escapeHtml(autoLabel)}</span>
+        <span class="lang-option-meta">${escapeHtml(sysMeta ? sysMeta.name : sysCode)}</span>
+      </span>
+      ${checkSvg}
+    </button>
+  `;
+  const localeItems = SUPPORTED_LOCALES.map((item) => `
+    <button type="button" class="lang-option" role="radio" data-lang-pref="${escapeHtml(item.code)}" aria-checked="${String(langPref === item.code)}">
+      <span class="lang-option-text">
+        <span class="lang-option-name">${escapeHtml(item.name)}</span>
+        <span class="lang-option-meta mono">${escapeHtml(item.code)}</span>
+      </span>
+      ${checkSvg}
+    </button>
+  `).join("");
+  list.innerHTML = autoItem + localeItems;
+}
+
+function openLanguagePicker() {
+  renderLanguagePicker();
+  const modal = $("lang-modal");
+  modal.hidden = false;
+  const active = modal.querySelector('.lang-option[aria-checked="true"]') || $("btn-lang-close");
+  if (active && typeof active.focus === "function") {
+    active.focus();
+  }
+}
+
+function closeLanguagePicker() {
+  const modal = $("lang-modal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  const trigger = $("btn-lang");
+  if (trigger && typeof trigger.focus === "function") {
+    trigger.focus();
+  }
+}
+
+async function selectLanguagePref(pref) {
+  const nextPref = pref === "auto" || LOCALE_MAP.has(pref) ? pref : "auto";
+  const nextLang = resolveLang(nextPref);
+  langPref = nextPref;
+  currentLang = nextLang;
+  try {
+    localStorage.setItem(LANG_STORAGE_KEY, langPref);
+  } catch (_) {
+    // Storage may be unavailable in some WebViews; the choice then lasts this session.
+  }
+  await ensureLocaleLoaded(currentLang);
+  applyTranslations();
+  closeLanguagePicker();
+}
+
 function applyTranslations() {
   document.documentElement.lang = currentLang;
   document.querySelectorAll("[data-i18n]").forEach((element) => {
-    element.textContent = t(element.getAttribute("data-i18n"));
+    const key = element.getAttribute("data-i18n");
+    if (hasTranslation(key)) {
+      element.textContent = t(key);
+    }
   });
   document.querySelectorAll("[data-i18n-placeholder]").forEach((element) => {
-    element.placeholder = t(element.getAttribute("data-i18n-placeholder"));
+    const key = element.getAttribute("data-i18n-placeholder");
+    if (hasTranslation(key)) {
+      element.placeholder = t(key);
+    }
   });
   document.querySelectorAll("[data-i18n-aria]").forEach((element) => {
-    element.setAttribute("aria-label", t(element.getAttribute("data-i18n-aria")));
+    const key = element.getAttribute("data-i18n-aria");
+    if (hasTranslation(key)) {
+      element.setAttribute("aria-label", t(key));
+    }
   });
-  document.querySelectorAll("#lang-select button").forEach((button) => {
-    button.setAttribute("aria-pressed", String(button.dataset.lang === currentLang));
-  });
+  updateLangButtonSummary();
+  if (!$("lang-modal").hidden) {
+    renderLanguagePicker();
+  }
   updatePltEngineButtons();
 
   renderOverview();
@@ -561,6 +485,13 @@ async function copyText(text) {
   return ok;
 }
 
+function shellQuoteArg(value) {
+  if (window.NeoZygiskWebUi && typeof window.NeoZygiskWebUi.shellQuote === "function") {
+    return window.NeoZygiskWebUi.shellQuote(value);
+  }
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
 async function openExternalUrl(url) {
   if (!ALLOWED_EXTERNAL_URLS.has(url)) {
     return;
@@ -568,7 +499,9 @@ async function openExternalUrl(url) {
   const exec = getExec();
   if (exec) {
     try {
-      const result = await exec(`am start -a android.intent.action.VIEW -d '${url}' >/dev/null 2>&1`);
+      const result = await exec(
+        `am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d ${shellQuoteArg(url)} >/dev/null 2>&1`,
+      );
       if (result && result.code === 0) {
         return;
       }
@@ -585,13 +518,18 @@ async function openExternalUrl(url) {
 
 function buildDiagnosticSummary() {
   const data = (snapshot && snapshot.data) || {};
-  const rootText = snapshot ? formatRootInfo(snapshot.root, data.root_implementation) : "unknown";
+  const live = (snapshot && snapshot.live) || {};
+  const rootText = snapshot ? formatRootInfo(snapshot.root, data) : "unknown";
   const romText = snapshot ? formatRomInfo(snapshot.rom) : "";
   const modules = (snapshot && snapshot.modules) || [];
   const monitor = normalizeStatus(data.monitor_status);
   const zygote = getAbiStatus(data, "zygote");
   const daemon = getAbiStatus(data, "daemon");
   const abiSuffix = zygote.rawAbi || daemon.rawAbi || "";
+  const liveDetails = [];
+  if (live.monitor_socket) liveDetails.push(`monitor_socket=${live.monitor_socket}`);
+  if (live.init_tracer_pid) liveDetails.push(`init_tracer_pid=${live.init_tracer_pid}`);
+  if (live.zygote_next === "1") liveDetails.push("zygote_next=present");
 
   const lines = [
     "### NyaZygisk Diagnostics",
@@ -605,6 +543,11 @@ function buildDiagnosticSummary() {
     `- Kernel: ${data.device_kernel || "unknown"}`,
     `- Android SDK: ${data.device_sdk || "unknown"} | ABI: ${data.device_abi || "unknown"}`,
     `- Status: monitor=${monitor}${data.monitor_stop_reason ? ` (${data.monitor_stop_reason})` : ""}, zygote${abiSuffix}=${zygote.status}, daemon${abiSuffix}=${daemon.status}`,
+  );
+  if (liveDetails.length) {
+    lines.push(`- Live: ${liveDetails.join(", ")}`);
+  }
+  lines.push(
     `- Config: anonymous_memory=${$("anonymous-memory").checked ? 1 : 0}, custom_linker=${$("custom-linker").checked ? 1 : 0}, init_agent=${$("init-agent").checked ? 1 : 0}, plt_engine=${currentPltEngine}, exclude_unmount=${$("exclude-unmount").checked ? 1 : 0}`,
     `- Excluded apps: ${excludedUserCount()}`,
     `- Active modules (${modules.length}):`,
@@ -714,6 +657,7 @@ function normalizeRootName(name) {
   const normalized = String(name || "").trim();
   const names = {
     apatch: "APatch",
+    folkpatch: "FolkPatch",
     kernelsu: "KernelSU",
     ksu: "KernelSU",
     magisk: "Magisk",
@@ -722,13 +666,68 @@ function normalizeRootName(name) {
   return names[normalized.toLowerCase()] || normalized;
 }
 
-function formatRootInfo(rootData, fallback) {
-  const name = normalizeRootName(rootData.root);
-  if (!name || name === "Unknown") {
-    return fallback || "-";
+function extractDaemonRootImpl(data) {
+  if (!data) {
+    return "";
   }
-  const version = rootData.version_text || rootData.version;
-  return version ? `${name} ${version}` : name;
+  if (typeof data === "string") {
+    return data.trim();
+  }
+  const direct = String(data.root_implementation || "").trim();
+  if (direct) {
+    return direct;
+  }
+  for (const key of ["daemon_64_error", "daemon_32_error"]) {
+    const errText = String(data[key] || "");
+    const match = errText.match(/root_implementation=([^\s]+)/);
+    if (match && match[1]) {
+      return match[1].trim();
+    }
+  }
+  return "";
+}
+
+function rootFamiliesMatch(daemonName, probeName) {
+  const d = daemonName.toLowerCase();
+  const p = probeName.toLowerCase();
+  if (!d || !p || p === "unknown") {
+    return false;
+  }
+  if (d === p) {
+    return true;
+  }
+  if (d === "apatch" && p === "folkpatch") {
+    return true;
+  }
+  if (d === "kernelsu" && p === "sukisu") {
+    return true;
+  }
+  return false;
+}
+
+function formatRootInfo(rootData, dataOrFallback) {
+  const probeName = normalizeRootName(rootData && rootData.root);
+  const probeVersion = (rootData && (rootData.version_text || rootData.version)) || "";
+  const daemonRaw = extractDaemonRootImpl(dataOrFallback);
+
+  if (daemonRaw) {
+    if (/^Invalid\(/i.test(daemonRaw)) {
+      return daemonRaw;
+    }
+    const daemonName = normalizeRootName(daemonRaw);
+    if (daemonName && daemonName !== "Unknown") {
+      if (rootFamiliesMatch(daemonName, probeName)) {
+        const displayName = probeName === "FolkPatch" || probeName === "SukiSU" ? probeName : daemonName;
+        return probeVersion ? `${displayName} ${probeVersion}` : displayName;
+      }
+      return daemonName;
+    }
+  }
+
+  if (!probeName || probeName === "Unknown") {
+    return daemonRaw || "-";
+  }
+  return probeVersion ? `${probeName} ${probeVersion}` : probeName;
 }
 
 // Vendor skins report their version through their own properties; show whichever is set.
@@ -883,106 +882,121 @@ function renderModules(modules) {
 // ---------------------------------------------------------------------------
 // Status command
 
-function decodeBase64Utf8(b64) {
-  if (!b64) return "";
-  try {
-    const binary = atob(b64.replace(/\s+/g, ""));
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return new TextDecoder().decode(bytes);
-  } catch (e) {
-    console.error("Base64 decode error:", e);
-    return "";
-  }
+function makeSectionBoundary() {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `__NZ_SEC_${Date.now().toString(36)}_${rand}__`;
 }
 
-function parseSectionOutput(stdout) {
+function parseSectionOutput(stdout, boundary) {
   const sections = {};
+  const prefix = `${boundary}:`;
   let currentSection = null;
   const buffer = [];
 
-  for (const line of stdout.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("---") && trimmed.endsWith("---") && trimmed.length > 6) {
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.startsWith(prefix)) {
       if (currentSection) {
-        sections[currentSection] = buffer.join("");
+        sections[currentSection] = buffer.join("\n");
         buffer.length = 0;
       }
-      currentSection = trimmed.slice(3, -3);
-    } else if (currentSection && trimmed.length > 0) {
-      buffer.push(trimmed);
+      const next = line.slice(prefix.length).trim();
+      currentSection = next === "END" ? null : next;
+    } else if (currentSection) {
+      buffer.push(line);
     }
   }
   if (currentSection) {
-    sections[currentSection] = buffer.join("");
+    sections[currentSection] = buffer.join("\n");
   }
 
   return {
-    prop: decodeBase64Utf8(sections.PROP || ""),
-    root: decodeBase64Utf8(sections.ROOT || ""),
-    rom: decodeBase64Utf8(sections.ROM || ""),
-    config: decodeBase64Utf8(sections.CONFIG || ""),
-    modules: decodeBase64Utf8(sections.MODULES || ""),
+    prop: sections.PROP || "",
+    root: sections.ROOT || "",
+    rom: sections.ROM || "",
+    config: sections.CONFIG || "",
+    modules: sections.MODULES || "",
+    live: sections.LIVE || "",
   };
 }
 
-function unifiedStatusCommand() {
+function unifiedStatusCommand(boundary) {
+  const b = shellQuoteArg(boundary);
   return [
+    `B=${b}`,
     'dump_all() {',
-    '  echo "---PROP---"',
-    `  base64 < ${PROP_PATH} 2>/dev/null`,
-    '  echo "---ROOT---"',
-    '  {',
-    '    r="Unknown"',
-    '    pidof apd >/dev/null 2>&1 && r="APatch"',
-    '    pidof fpd >/dev/null 2>&1 && r="FolkPatch"',
-    '    [ -d /data/adb/ksu ] && r="KernelSU"',
-    '    pidof magiskd >/dev/null 2>&1 && r="Magisk"',
-    '    echo "root=$r"',
-    '    if [ "$r" = "APatch" ] || [ "$r" = "FolkPatch" ]; then',
-    '      if command -v apd >/dev/null 2>&1; then',
-    '        v=$(apd -V 2>/dev/null | head -n 1)',
-    '        [ -n "$v" ] && echo "version_text=$v"',
+    '  printf "\\n%s:PROP\\n" "$B"',
+    `  cat ${PROP_PATH} 2>/dev/null || true`,
+    '  printf "\\n%s:ROOT\\n" "$B"',
+    '  r="Unknown"',
+    '  v=""',
+    '  if pidof magiskd >/dev/null 2>&1; then',
+    '    r="Magisk"',
+    '    for b in magisk /sbin/magisk /system/bin/magisk /debug_ramdisk/magisk; do',
+    '      if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
+    '        v=$("$b" -v 2>/dev/null | head -n 1)',
+    '        [ -n "$v" ] && break',
     '      fi',
-    '    elif [ "$r" = "KernelSU" ]; then',
-    '      if command -v ksud >/dev/null 2>&1; then',
-    '        v=$(ksud -V 2>/dev/null | head -n 1)',
-    '        [ -n "$v" ] && echo "version_text=$v"',
+    '    done',
+    '  elif pidof fpd >/dev/null 2>&1 || command -v fpd >/dev/null 2>&1; then',
+    '    r="FolkPatch"',
+    '    for b in fpd apd /data/adb/apd; do',
+    '      if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
+    '        v=$("$b" -V 2>/dev/null | head -n 1)',
+    '        [ -n "$v" ] && break',
     '      fi',
-    '    elif [ "$r" = "Magisk" ]; then',
-    '      if command -v magisk >/dev/null 2>&1; then',
-    '        v=$(magisk -v 2>/dev/null | head -n 1)',
-    '        [ -n "$v" ] && echo "version_text=$v"',
+    '    done',
+    '  elif pidof apd >/dev/null 2>&1 || [ -x /data/adb/apd ]; then',
+    '    r="APatch"',
+    '    for b in apd /data/adb/apd; do',
+    '      if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
+    '        v=$("$b" -V 2>/dev/null | head -n 1)',
+    '        [ -n "$v" ] && break',
     '      fi',
+    '    done',
+    '  elif command -v ksud >/dev/null 2>&1 || [ -x /data/adb/ksu/bin/ksud ] || [ -d /data/adb/ksu ]; then',
+    '    r="KernelSU"',
+    '    for b in ksud /data/adb/ksu/bin/ksud; do',
+    '      if command -v "$b" >/dev/null 2>&1 || [ -x "$b" ]; then',
+    '        v=$("$b" -V 2>/dev/null | head -n 1)',
+    '        [ -n "$v" ] && break',
+    '      fi',
+    '    done',
+    '    case "$v" in *[Ss][Uu][Kk][Ii][Ss][Uu]*) r="SukiSU" ;; esac',
+    '  fi',
+    '  printf "root=%s\\n" "$r"',
+    '  [ -n "$v" ] && printf "version_text=%s\\n" "$v"',
+    '  printf "\\n%s:ROM\\n" "$B"',
+    '  for p in ro.build.version.oplusrom.display ro.build.version.oplusrom ro.mi.os.version.name ro.miui.ui.version.name ro.build.version.oneui; do',
+    '    v=$(getprop "$p")',
+    '    [ -n "$v" ] && printf "%s=%s\\n" "$p" "$v"',
+    '  done',
+    '  printf "\\n%s:CONFIG\\n" "$B"',
+    `  cat ${CONFIG_PATH} 2>/dev/null || true`,
+    '  printf "\\n%s:MODULES\\n" "$B"',
+    '  for d in /data/adb/modules/*; do',
+    '    [ -d "$d" ] || continue',
+    '    [ -f "$d/disable" ] && continue',
+    '    [ -f "$d/remove" ] && continue',
+    '    has_zy=0',
+    '    if [ -f "$d/zygisk/arm64-v8a.so" ] || [ -f "$d/zygisk/armeabi-v7a.so" ] || [ -f "$d/zygisk/x86_64.so" ] || [ -f "$d/zygisk/x86.so" ] || [ -f "$d/zygisk/riscv64.so" ] || [ -f "$d/zn_modules.txt" ]; then',
+    '      has_zy=1',
     '    fi',
-    '  } | base64',
-    '  echo "---ROM---"',
-    '  {',
-    '    for p in ro.build.version.oplusrom.display ro.build.version.oplusrom ro.mi.os.version.name ro.miui.ui.version.name ro.build.version.oneui; do',
-    '      v=$(getprop "$p")',
-    '      [ -n "$v" ] && echo "$p=$v"',
+    '    [ "$has_zy" -eq 1 ] || continue',
+    `    printf "${MODULE_MARKER}%s\\n" "\${d##*/}"`,
+    '    cat "$d/module.prop" 2>/dev/null || true',
+    '    printf "\\n"',
+    '  done',
+    '  printf "\\n%s:LIVE\\n" "$B"',
+    '  _zd=""',
+    `  if [ -x ${MODULE_BIN_DIR}/zygiskd64 ]; then _zd=${MODULE_BIN_DIR}/zygiskd64; elif [ -x ${MODULE_BIN_DIR}/zygiskd32 ]; then _zd=${MODULE_BIN_DIR}/zygiskd32; fi`,
+    '  if [ -n "$_zd" ]; then',
+    '    "$_zd" status 2>/dev/null | while IFS= read -r _l || [ -n "$_l" ]; do',
+    '      case "$_l" in monitor_socket=*|init_tracer_pid=*) printf "%s\\n" "$_l" ;; esac',
     '    done',
-    '  } | base64',
-    '  echo "---CONFIG---"',
-    `  base64 < ${CONFIG_PATH} 2>/dev/null`,
-    '  echo "---MODULES---"',
-    '  {',
-    '    for d in /data/adb/modules/*; do',
-    '      [ -d "$d" ] || continue',
-    '      [ -f "$d/disable" ] && continue',
-    '      [ -f "$d/remove" ] && continue',
-    '      has_zy=0',
-    '      if [ -f "$d/zygisk/arm64-v8a.so" ] || [ -f "$d/zygisk/armeabi-v7a.so" ] || [ -f "$d/zygisk/x86_64.so" ] || [ -f "$d/zygisk/x86.so" ] || [ -f "$d/zygisk/riscv64.so" ] || [ -f "$d/zn_modules.txt" ]; then',
-    '        has_zy=1',
-    '      fi',
-    '      [ "$has_zy" -eq 1 ] || continue',
-    `      echo "${MODULE_MARKER}\${d##*/}"`,
-    '      cat "$d/module.prop" 2>/dev/null',
-    '      echo',
-    '    done',
-    '  } | base64',
+    '  fi',
+    '  [ -x /system/bin/zygote_next ] && printf "zygote_next=1\\n"',
+    '  printf "\\n%s:END\\n" "$B"',
     '}',
     'dump_all',
   ].join("\n");
@@ -1023,12 +1037,20 @@ async function refresh(showSuccessToast) {
     return;
   }
 
+  const generation = ++refreshGeneration;
   setLoading(true);
   try {
     // Never read config.prop while a write is still in flight.
     await configWrite;
+    if (generation !== refreshGeneration) {
+      return;
+    }
     const writeBeforeRead = configWrite;
-    const result = await exec(unifiedStatusCommand());
+    const boundary = makeSectionBoundary();
+    const result = await exec(unifiedStatusCommand(boundary));
+    if (generation !== refreshGeneration) {
+      return;
+    }
     if (result.code !== 0 && !result.stdout) {
       snapshot = null;
       renderOverview();
@@ -1036,10 +1058,16 @@ async function refresh(showSuccessToast) {
       return;
     }
 
-    const sections = parseSectionOutput(result.stdout);
+    const sections = parseSectionOutput(result.stdout, boundary);
     const data = parseProp(sections.prop);
+    const live = parseProp(sections.live);
+    if (live.monitor_socket === "dead" && GOOD_STATUSES.has(data.monitor_status)) {
+      data.monitor_status = "stopped";
+      data.monitor_stop_reason = data.monitor_stop_reason || "monitor_socket_dead";
+    }
     snapshot = {
       data,
+      live,
       root: parseProp(sections.root),
       rom: parseProp(sections.rom),
       modules: mergeModules(parseModuleScan(sections.modules), parseDaemonModules(data)),
@@ -1066,17 +1094,22 @@ async function refresh(showSuccessToast) {
     }
 
     if (appsState !== "ready" || showSuccessToast) {
-      await loadApps();
+      await loadApps(generation);
     } else {
       await refreshRunningProcs();
+      if (generation !== refreshGeneration) {
+        return;
+      }
       renderApps();
     }
 
-    if (showSuccessToast) {
+    if (showSuccessToast && generation === refreshGeneration) {
       showToast("reloaded");
     }
   } finally {
-    setLoading(false);
+    if (generation === refreshGeneration) {
+      setLoading(false);
+    }
   }
 }
 
@@ -1087,7 +1120,7 @@ function renderOverview() {
   }
   const { data, root, rom, modules } = snapshot;
 
-  const rootText = formatRootInfo(root, data.root_implementation);
+  const rootText = formatRootInfo(root, data);
   $("v-root").textContent = rootText;
   const romText = formatRomInfo(rom);
   $("v-rom").textContent = romText || "-";
@@ -1140,12 +1173,10 @@ function runningProcsCommand() {
   return [
     'sh -c \'read -r _s < /proc/self/stat 2>/dev/null || exit 0; case "$_s" in *") "*) _s=${_s##*) }; set -- $_s; echo "tick=${20}";; esac\'',
     'while read -r _k _v _; do [ "$_k" = "btime" ] && { echo "btime=$_v"; break; }; done < /proc/stat 2>/dev/null',
-    'for _e in $(stat -c "%u:%n" /proc/[0-9]* 2>/dev/null || true); do',
-    '  _u=${_e%%:*}',
+    'stat -c "%u:%n" /proc/[0-9]* 2>/dev/null | while IFS=: read -r _u _d; do',
     '  case "$_u" in ""|*[!0-9]*) continue;; esac',
     '  _a=$((_u % 100000))',
     '  if [ "$_a" -ge 10000 ] && [ "$_a" -le 19999 ]; then',
-    '    _d=${_e#*:}',
     '    if [ -r "$_d/stat" ] && read -r _s < "$_d/stat" 2>/dev/null; then',
     '      case "$_s" in *") "*) _s=${_s##*) }; set -- $_s; echo "proc=$_a:${20}";; esac',
     '    fi',
@@ -1155,21 +1186,28 @@ function runningProcsCommand() {
   ].join("\n");
 }
 
-// Writes one key of config.prop atomically, keeping every other key. Callers must pass a
-// value made only of [A-Za-z0-9_.,] so it can sit inside single quotes.
+// Writes one key of config.prop atomically, keeping every other key. Callers must pass an
+// allowed key and a value made only of [A-Za-z0-9_.,].
 function setConfigValue(key, value) {
   const exec = getExec();
-  if (!exec || !/^[A-Za-z0-9_.,]*$/.test(value)) {
+  if (!exec || !ALLOWED_CONFIG_KEYS.has(key) || !/^[A-Za-z0-9_.,]*$/.test(value)) {
     return Promise.resolve({ code: 1 });
   }
   const withProcs = key === "exclude_apps" || key === "exclude_unmount";
-  const baseCmd =
-    `mkdir -p ${CONFIG_DIR} && ` +
-    `{ if [ -f ${CONFIG_PATH} ]; then grep -v '^${key}=' ${CONFIG_PATH}; fi; ` +
-    `printf '${key}=${value}\\n'; } > ${CONFIG_PATH}.tmp && ` +
-    `mv ${CONFIG_PATH}.tmp ${CONFIG_PATH} && chmod 0600 ${CONFIG_PATH} && ` +
-    `(chcon u:object_r:system_file:s0 ${CONFIG_PATH} 2>/dev/null || true) && ` +
-    `(chown root:root ${CONFIG_PATH} 2>/dev/null || true)`;
+  const baseCmd = [
+    `umask 077 && mkdir -m 0700 -p ${CONFIG_DIR} && _tmp="${CONFIG_PATH}.tmp.$$" &&`,
+    `{ if [ -f ${CONFIG_PATH} ]; then`,
+    `    while IFS= read -r _line || [ -n "$_line" ]; do`,
+    `      case "$_line" in ${key}=*) ;; *) printf '%s\\n' "$_line" ;; esac`,
+    `    done < ${CONFIG_PATH};`,
+    `  fi;`,
+    `  printf '%s=%s\\n' ${shellQuoteArg(key)} ${shellQuoteArg(value)};`,
+    `} > "$_tmp" &&`,
+    `chmod 0600 "$_tmp" &&`,
+    `(chcon u:object_r:system_file:s0 "$_tmp" 2>/dev/null || true) &&`,
+    `(chown root:root "$_tmp" 2>/dev/null || true) &&`,
+    `mv -f "$_tmp" ${CONFIG_PATH} || { rm -f "${CONFIG_PATH}.tmp.$$"; exit 1; }`,
+  ].join(" ");
   return exec(withProcs ? `${baseCmd} && echo "---PROCS---" && {\n${runningProcsCommand()}\n}` : baseCmd);
 }
 
@@ -1421,43 +1459,68 @@ function syncPendingPollTimer() {
   }
 }
 
-function appsCommand() {
-  return [
-    'pm list packages -3 2>/dev/null',
+function appsCommand(includePmList) {
+  const parts = [];
+  if (includePmList) {
+    parts.push('pm list packages -3 2>/dev/null');
+  }
+  parts.push(
     'echo "---UIDS---"',
     `cut -d' ' -f1,2 ${PACKAGES_LIST_PATH} 2>/dev/null`,
     'echo "---PROCS---"',
     runningProcsCommand(),
-  ].join("\n");
+  );
+  return parts.join("\n");
 }
 
-// Uses the KernelSU WebUI package API for display names when the manager provides it.
+function listUserPackagesFromBridge() {
+  if (window.NeoZygiskWebUi && typeof window.NeoZygiskWebUi.listUserPackages === "function") {
+    return window.NeoZygiskWebUi.listUserPackages();
+  }
+  return null;
+}
+
+// Uses the active WebUI manager bridge package API in bounded chunks for display names.
 function loadAppLabels(packages) {
-  const bridge = window.ksu;
+  if (window.NeoZygiskWebUi && typeof window.NeoZygiskWebUi.getPackagesInfo === "function") {
+    return window.NeoZygiskWebUi.getPackagesInfo(packages, 100);
+  }
+  const bridge =
+    window.NeoZygiskWebUi && typeof window.NeoZygiskWebUi.getBridge === "function"
+      ? window.NeoZygiskWebUi.getBridge()
+      : window.ksu;
   if (!bridge || typeof bridge.getPackagesInfo !== "function" || !packages.length) {
     return {};
   }
-  try {
-    const info = JSON.parse(bridge.getPackagesInfo(JSON.stringify(packages)));
-    const labels = {};
-    (Array.isArray(info) ? info : []).forEach((item) => {
-      if (item && item.packageName && item.appLabel) {
-        labels[item.packageName] = String(item.appLabel);
-      }
-    });
-    return labels;
-  } catch (_) {
-    return {};
+  const labels = {};
+  for (let i = 0; i < packages.length; i += 100) {
+    const chunk = packages.slice(i, i + 100);
+    try {
+      const info = JSON.parse(bridge.getPackagesInfo(JSON.stringify(chunk)));
+      (Array.isArray(info) ? info : []).forEach((item) => {
+        if (item && item.packageName && item.appLabel) {
+          labels[item.packageName] = String(item.appLabel);
+        }
+      });
+    } catch (_) {
+      // Skip failing batch so remaining chunks still populate labels.
+    }
   }
+  return labels;
 }
 
-async function loadApps() {
+async function loadApps(generation = refreshGeneration) {
   const exec = getExec();
   if (!exec) {
     return;
   }
 
-  const result = await exec(appsCommand());
+  const bridgePkgs = listUserPackagesFromBridge();
+  const useBridgePkgs = Array.isArray(bridgePkgs) && bridgePkgs.length > 0;
+  const result = await exec(appsCommand(!useBridgePkgs));
+  if (generation !== refreshGeneration) {
+    return;
+  }
   if (result.code !== 0 && !result.stdout) {
     appsState = "failed";
     renderApps();
@@ -1467,10 +1530,12 @@ async function loadApps() {
 
   const [pmPart, restPart = ""] = result.stdout.split("---UIDS---");
   const [uidPart = "", procPart = ""] = restPart.split("---PROCS---");
-  const packages = pmPart
-    .split(/\r?\n/)
-    .map((line) => line.trim().replace(/^package:/, ""))
-    .filter((pkg) => PACKAGE_RE.test(pkg));
+  const packages = useBridgePkgs
+    ? bridgePkgs
+    : pmPart
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/^package:/, ""))
+      .filter((pkg) => PACKAGE_RE.test(pkg));
 
   // Mirror the daemon: packages sharing an app id are excluded together or not at all.
   appIdByPkg = new Map();

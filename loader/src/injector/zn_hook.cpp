@@ -39,6 +39,21 @@ namespace zn::hook {
 
 namespace {
 
+// Heap-allocate hook mutexes via lock-free atomic CAS so anonymous_memory mremap
+// of libzygisk.so's .data/.bss VMA can never tear a live FUTEX_PRIVATE word.
+std::mutex& getHeapMutex(std::atomic<std::mutex*>& slot) {
+    std::mutex* m = slot.load(std::memory_order_acquire);
+    if (m != nullptr) return *m;
+    auto* fresh = new std::mutex();
+    std::mutex* expected = nullptr;
+    if (slot.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+        return *fresh;
+    }
+    delete fresh;
+    return *expected;
+}
+
 std::atomic<PltEngine> g_plt_engine{PltEngine::kYukiPlt};
 std::atomic<bool> g_plt_engine_initialized{false};
 
@@ -110,10 +125,14 @@ struct StubSlot {
 
 class StubPool {
 public:
+#if defined(__arm__)
+    static constexpr size_t kSlotSize = 20;
+#else
     static constexpr size_t kSlotSize = 16;
+#endif
 
     static StubSlot alloc(void* initial_target) {
-        std::lock_guard<std::mutex> lk(mutex_);
+        std::lock_guard<std::mutex> lk(mutex());
         if (slabs_.empty() || slabs_.back().next_idx >= slabs_.back().capacity) {
             if (!allocateSlabLocked()) {
                 return {};
@@ -129,9 +148,28 @@ public:
     }
 
     static size_t slabCount() {
-        std::lock_guard<std::mutex> lk(mutex_);
+        std::lock_guard<std::mutex> lk(mutex());
         return slabs_.size();
     }
+
+    static void forEachSlab(void (*fn)(uintptr_t code_base, size_t size, void* arg), void* arg) {
+        if (fn == nullptr) return;
+        std::vector<std::pair<uintptr_t, size_t>> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(mutex());
+            snapshot.reserve(slabs_.size());
+            for (const auto& slab : slabs_) {
+                if (slab.data_base > slab.code_base) {
+                    snapshot.emplace_back(slab.code_base, slab.data_base - slab.code_base);
+                }
+            }
+        }
+        for (const auto& [code_base, size] : snapshot) {
+            fn(code_base, size, arg);
+        }
+    }
+
+    static std::mutex& mutex() { return getHeapMutex(mutex_ptr_); }
 
 private:
     struct Slab {
@@ -160,12 +198,15 @@ private:
         (void)code_addr;
         // ARM-mode interworking stub: reaches any 32-bit data_addr regardless of page size
         // and branches cleanly to both ARM (bit0=0) and Thumb (bit0=1) targets.
-        const uint32_t insns[4] = {
-            0xe59fc004u,                          // ldr ip, [pc, #4]  (loads data_addr at +12)
+        // dmb ish orders the caller's GOT load before loading *data_addr on ARMv7 SMP.
+        const uint32_t insns[5] = {
+            0xe59fc008u,                          // ldr ip, [pc, #8]  (loads data_addr at +16)
+            0xf57ff05bu,                          // dmb ish
             0xe59cc000u,                          // ldr ip, [ip, #0]  (loads *data_addr)
             0xe12fff1cu,                          // bx  ip
             static_cast<uint32_t>(data_addr),     // .word data_addr
         };
+        static_assert(sizeof(insns) == kSlotSize);
         memcpy(code, insns, sizeof(insns));
         return true;
 #elif defined(__x86_64__)
@@ -200,11 +241,12 @@ private:
         const int32_t lo12 = static_cast<int32_t>(delta - hi20);
         const uint32_t insns[4] = {
             static_cast<uint32_t>(hi20) | (6u << 7) | 0x17u,                        // auipc t1, hi20
+            0x0220000fu,                                                            // fence r, r
             ((static_cast<uint32_t>(lo12) & 0xfffu) << 20) | (6u << 15) | (3u << 12) |
                 (6u << 7) | 0x03u,                                                  // ld t1, lo12(t1)
             (6u << 15) | 0x67u,                                                     // jr t1
-            0x00000013u,                                                            // nop
         };
+        static_assert(sizeof(insns) == kSlotSize);
         memcpy(code, insns, sizeof(insns));
         return true;
 #else
@@ -298,7 +340,7 @@ private:
         return true;
     }
 
-    static inline std::mutex mutex_;
+    static inline std::atomic<std::mutex*> mutex_ptr_{nullptr};
     static inline std::vector<Slab> slabs_;
 };
 
@@ -363,7 +405,8 @@ struct InlineChain {
     std::deque<InlineNode> nodes;
 };
 
-std::mutex g_inline_mutex;
+std::atomic<std::mutex*> g_inline_mutex_ptr{nullptr};
+std::mutex& inlineMutex() { return getHeapMutex(g_inline_mutex_ptr); }
 std::map<uintptr_t, InlineChain> g_inline_chains;
 std::set<uintptr_t> g_direct_inline_targets;
 
@@ -381,9 +424,14 @@ struct UnhookCowDiscardCtx {
     uintptr_t retiring_key = 0;
 };
 
-thread_local UnhookCowDiscardCtx g_unhook_cow_ctx{};
-thread_local bool g_dobby_patch_ok = true;
-thread_local bool g_skip_dobby_patch = false;
+// Plain file-scope state (protected by inlineMutex() across all reads/writes).
+// Do NOT use TLS keywords here: Android minSdk < 29 pulls in compiler-rt emutls,
+// which registers a process-wide pthread_key destructor inside libzygisk.so .text
+// that dangles and can SIGSEGV on thread exit after musttail munmap().
+UnhookCowDiscardCtx g_unhook_cow_ctx{};
+bool g_dobby_patch_ok = true;
+bool g_skip_dobby_patch = false;
+#endif
 
 // True when [patch_start_page, patch_end_page) belongs exclusively to a clean,
 // file-backed, non-writable MAP_PRIVATE code VMA (such as libc.so / libselinux.so)
@@ -422,7 +470,6 @@ bool canDiscardCodeCowPagesLocked(uintptr_t patch_start_page, uintptr_t patch_en
     }
     return true;
 }
-#endif
 
 }  // namespace
 
@@ -534,7 +581,8 @@ struct PltChain {
     std::deque<PltNode> nodes;
 };
 
-std::mutex g_plt_mutex;
+std::atomic<std::mutex*> g_plt_mutex_ptr{nullptr};
+std::mutex& pltMutex() { return getHeapMutex(g_plt_mutex_ptr); }
 std::map<PltKey, PltChain> g_plt_chains;
 
 const znn::MapEntry* findTargetEntry(const std::vector<znn::MapEntry>& maps, uintptr_t base) {
@@ -783,6 +831,14 @@ bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const 
         } else if (lspltPatchRaw(entry.dev, entry.inode, symbol, prev_handler, &lsplt_prev)) {
             chain.backend = PltEngine::kLsplt;
             trimYukiStorageIfIdleLocked();
+        } else {
+            // Original YukiPLT handle was already unhooked; clear dead state so
+            // trimYukiStorageIfIdleLocked() and future teardown do not see a stale handle.
+            chain.yuki_handle.token = 0;
+            chain.backend = PltEngine::kLsplt;
+            trimYukiStorageIfIdleLocked();
+            LOGE("ZN pltHook %s: retarget and rollback both failed; cleared dead YukiPLT handle",
+                 symbol);
         }
         return false;
     }
@@ -816,11 +872,18 @@ bool retargetPltBackendLocked(const znn::MapEntry& entry, uintptr_t base, const 
             chain.bh_stub = reinstalled.bh_stub;
         } else if (lspltPatchRaw(entry.dev, entry.inode, symbol, prev_handler, &lsplt_prev)) {
             chain.backend = PltEngine::kLsplt;
+        } else {
+            // Original ByteHook stub was already unhooked; clear dead state cleanly.
+            chain.bh_stub = nullptr;
+            chain.backend = PltEngine::kLsplt;
+            LOGE("ZN pltHook %s: retarget and rollback both failed; cleared dead ByteHook stub",
+                 symbol);
         }
         return false;
     }
 #else
     (void) base;
+    (void) chain;
 #endif
     void* patched_prev = nullptr;
     if (!lspltPatchRaw(entry.dev, entry.inode, symbol, new_got_target, &patched_prev)) {
@@ -839,6 +902,10 @@ void setPltEngine(PltEngine e) {
 
 size_t getStubSlabCount() {
     return StubPool::slabCount();
+}
+
+void forEachStubSlab(void (*fn)(uintptr_t code_base, size_t size, void* arg), void* arg) {
+    StubPool::forEachSlab(fn, arg);
 }
 
 void initPltEngineFromConfig() {
@@ -875,31 +942,55 @@ PltEngine getPltEngine() {
     return g_plt_engine.load(std::memory_order_acquire);
 }
 
-bool prepareFork() {
 #ifndef __riscv
-    if (!g_yukiplt_used.load(std::memory_order_acquire)) return false;
-    const yukiplt_c_error err = yukiplt_c_prepare_fork();
-    if (err.code != YUKIPLT_C_SUCCESS) {
-        LOGW("ZN hook: yukiplt_c_prepare_fork failed: %s (errno=%d)",
-             yukiplt_c_error_name(err.code), err.sys_errno);
-        return false;
-    }
-    return true;
-#else
-    return false;
+// Protected by pltMutex(), held continuously from prepareFork() through afterFork*().
+bool g_fork_yuki_prepared = false;
 #endif
+
+// Lock hierarchy (strictly preserved across all call paths and clean.cpp):
+//   pltMutex() -> inlineMutex() -> StubPool::mutex() -> yukiplt_c_prepare_fork()
+//                                  (and StubPool::mutex() -> CfiGranuleRefTable::lock)
+bool prepareFork() {
+    pltMutex().lock();
+    inlineMutex().lock();
+    StubPool::mutex().lock();
+#ifndef __riscv
+    g_fork_yuki_prepared = false;
+    if (g_yukiplt_used.load(std::memory_order_acquire)) {
+        const yukiplt_c_error err = yukiplt_c_prepare_fork();
+        if (err.code != YUKIPLT_C_SUCCESS) {
+            LOGW("ZN hook: yukiplt_c_prepare_fork failed: %s (errno=%d)",
+                 yukiplt_c_error_name(err.code), err.sys_errno);
+        } else {
+            g_fork_yuki_prepared = true;
+        }
+    }
+#endif
+    return true;
 }
 
 void afterForkParent() {
 #ifndef __riscv
-    yukiplt_c_after_fork_parent();
+    if (g_fork_yuki_prepared) {
+        g_fork_yuki_prepared = false;
+        yukiplt_c_after_fork_parent();
+    }
 #endif
+    StubPool::mutex().unlock();
+    inlineMutex().unlock();
+    pltMutex().unlock();
 }
 
 void afterForkChild() {
 #ifndef __riscv
-    yukiplt_c_after_fork_child();
+    if (g_fork_yuki_prepared) {
+        g_fork_yuki_prepared = false;
+        yukiplt_c_after_fork_child();
+    }
 #endif
+    StubPool::mutex().unlock();
+    inlineMutex().unlock();
+    pltMutex().unlock();
 }
 
 bool hasActiveHooks() {
@@ -910,21 +1001,29 @@ bool hasActiveHooks() {
     if (g_bytehook_init_result == 0) return true;
 #endif
     {
-        std::lock_guard<std::mutex> lk(g_inline_mutex);
+        std::lock_guard<std::mutex> lk(inlineMutex());
         if (!g_inline_chains.empty() || !g_direct_inline_targets.empty()) return true;
     }
     {
-        std::lock_guard<std::mutex> lk(g_plt_mutex);
+        std::lock_guard<std::mutex> lk(pltMutex());
         if (!g_plt_chains.empty()) return true;
     }
     return false;
+}
+
+void trimIdleStorage() {
+#ifndef __riscv
+    if (!g_yukiplt_used.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(pltMutex());
+    trimYukiStorageIfIdleLocked();
+#endif
 }
 
 bool inlineHook(void* target, void* addr, void** original) {
     if (!target || !addr) return false;
 
     const uintptr_t key = normalizeTargetKey(target);
-    std::lock_guard<std::mutex> lk(g_inline_mutex);
+    std::lock_guard<std::mutex> lk(inlineMutex());
 
     auto it = g_inline_chains.find(key);
     if (it != g_inline_chains.end()) {
@@ -1027,7 +1126,7 @@ bool inlineUnhook(void* target, void* caller_addr) {
     if (!target) return false;
 
     const uintptr_t key = normalizeTargetKey(target);
-    std::lock_guard<std::mutex> lk(g_inline_mutex);
+    std::lock_guard<std::mutex> lk(inlineMutex());
 
     auto destroyTarget = [&](void* raw_target) -> bool {
 #ifndef __riscv
@@ -1037,21 +1136,48 @@ bool inlineUnhook(void* target, void* caller_addr) {
         g_unhook_cow_ctx = {};
         return rc_ok && g_dobby_patch_ok;
 #else
-        return DobbyDestroy(raw_target) == RT_SUCCESS;
+        const bool ok = DobbyDestroy(raw_target) == RT_SUCCESS;
+        if (ok && raw_target != nullptr) {
+            constexpr size_t kMaxRv64PrologueBytes = 32;
+            const long raw_pg = sysconf(_SC_PAGESIZE);
+            const size_t pg = raw_pg > 0 ? static_cast<size_t>(raw_pg) : 4096;
+            const uintptr_t start_addr = reinterpret_cast<uintptr_t>(raw_target);
+            const uintptr_t patch_start_page = start_addr & ~(pg - 1);
+            const uintptr_t patch_end_page =
+                ((start_addr + kMaxRv64PrologueBytes - 1) & ~(pg - 1)) + pg;
+            if (canDiscardCodeCowPagesLocked(patch_start_page, patch_end_page, key)) {
+                if (madvise(reinterpret_cast<void*>(patch_start_page),
+                            patch_end_page - patch_start_page, MADV_DONTNEED) == 0) {
+                    __builtin___clear_cache(
+                        reinterpret_cast<char*>(start_addr),
+                        reinterpret_cast<char*>(start_addr + kMaxRv64PrologueBytes));
+                    LOGV("ZN inlineUnhook: discarded COW pages [%p, %p) via MADV_DONTNEED",
+                         reinterpret_cast<void*>(patch_start_page),
+                         reinterpret_cast<void*>(patch_end_page));
+                }
+            }
+        }
+        return ok;
 #endif
     };
 
     auto it = g_inline_chains.find(key);
     if (it == g_inline_chains.end()) {
-        g_direct_inline_targets.erase(key);
-        return destroyTarget(target);
+        const bool ok = destroyTarget(target);
+        if (ok) {
+            g_direct_inline_targets.erase(key);
+        }
+        return ok;
     }
 
     InlineChain& chain = it->second;
     if (chain.nodes.empty()) {
         void* raw_target = chain.raw_target ? chain.raw_target : target;
-        g_inline_chains.erase(it);
-        return destroyTarget(raw_target);
+        const bool ok = destroyTarget(raw_target);
+        if (ok) {
+            g_inline_chains.erase(it);
+        }
+        return ok;
     }
 
     size_t remove_idx = 0;
@@ -1076,8 +1202,7 @@ bool inlineUnhook(void* target, void* caller_addr) {
         void* raw_target = chain.raw_target;
         StubSlot head_slot = chain.head_slot;
         StubSlot last_next_slot = chain.nodes[0].next_slot;
-        g_inline_chains.erase(it);
-        bool ok = destroyTarget(raw_target);
+        const bool ok = destroyTarget(raw_target);
         if (ok) {
             // Once raw_target's original instructions are back in place, route any
             // late callers holding the stub trampolines straight to raw_target.
@@ -1085,7 +1210,11 @@ bool inlineUnhook(void* target, void* caller_addr) {
             if (last_next_slot) {
                 __atomic_store_n(last_next_slot.data, raw_target, __ATOMIC_RELEASE);
             }
+            g_inline_chains.erase(it);
         } else {
+            // Retain the chain entry (with empty nodes) so hasActiveHooks() remains true
+            // while the detour/stub stays live and a future inlineUnhook() can retry.
+            chain.nodes.clear();
             LOGW("ZN inlineUnhook %p: prologue restore failed; keeping stub bypassed to %p",
                  target, head_slot.data ? *head_slot.data : nullptr);
         }
@@ -1119,7 +1248,7 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
     const PltKey key{entry->dev, entry->inode, std::string(symbol)};
     LOGI("ZN pltHook base=%p symbol=%s (path=%s)", base, symbol, entry->path.c_str());
 
-    std::lock_guard<std::mutex> lk(g_plt_mutex);
+    std::lock_guard<std::mutex> lk(pltMutex());
 
     auto it = g_plt_chains.find(key);
     if (it != g_plt_chains.end()) {
@@ -1140,14 +1269,19 @@ bool pltHook(void* base, const char* symbol, void* hook, void** original) {
                     __atomic_store_n(chain.head_slot.data, chain.real_orig, __ATOMIC_RELEASE);
                 }
                 const bool was_yuki = (chain.backend == PltEngine::kYukiPlt);
-                bool ok = uninstallPltBackend(key, chain);
+                const bool ok = uninstallPltBackend(key, chain);
+                if (!ok) {
+                    LOGW("ZN pltHook %s: backend uninstall failed; retaining chain tracking",
+                         symbol);
+                    return false;
+                }
                 void* orig = chain.real_orig;
                 g_plt_chains.erase(it);
                 if (was_yuki) {
                     trimYukiStorageIfIdleLocked();
                 }
-                if (ok && original != nullptr) *original = orig;
-                return ok;
+                if (original != nullptr) *original = orig;
+                return true;
             }
 
             if (chain.uses_stub) {

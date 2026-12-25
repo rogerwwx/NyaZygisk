@@ -15,8 +15,10 @@ pub mod recovery;
 pub mod status;
 
 use crate::constants::{
-    BRIDGE_LIB_NAME, INIT_TARGETS_FILE_NAME, MONITOR_LOCK_NAME, MONITOR_SOCKET_NAME,
-    MonitorCommand, PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY, TRACE_OK, ZKSU_VERSION,
+    BRIDGE_LIB_NAME, BRIDGE_V2_MARKER_NAME, INIT_ABORT_MSG, INIT_INJECTING_SENTINEL,
+    INIT_TARGETS_FILE_NAME, MONITOR_LOCK_NAME, MONITOR_SOCKET_NAME, MonitorCommand,
+    PATH_MODULES_DIR, RearmResult, TRACE_MAPPED_ONLY, TRACE_OK, TRACE_ROLLBACK_FAILED,
+    ZKSU_VERSION,
 };
 use crate::ctl;
 use crate::monitor::abi::ZygoteAbiManager;
@@ -37,12 +39,13 @@ use crate::monitor::recovery::{
 use crate::monitor::status::{MonitorBackendKind, MonitorTracingState, StatusTracker};
 use crate::utils::atomic_write_file;
 use crate::zn_config::{self, ZnTargetRule};
+use rustix::cmsg_space;
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::fd::{AsFd, FromRawFd, OwnedFd};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendFlags, SocketAddrUnix,
-    SocketFlags, SocketType, bind, recvmsg, sendto, socket_with,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags,
+    SocketAddrUnix, SocketFlags, SocketType, bind, recvmsg, sendto, socket_with, sockopt,
 };
 use rustix::time::{
     Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
@@ -50,7 +53,7 @@ use rustix::time::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, IoSliceMut};
+use std::io::{self, IoSliceMut, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -68,10 +71,10 @@ const TOKEN_PIDFD_BASE: u64 = 1u64 << 32;
 /// can still catch the zygote at its exec. The stage only waits 5s for the control socket and then
 /// lets init continue: a bridge still resolving remote symbols at that point would arm *after*
 /// zygote-start, lose the pre-exec event, and leave every Zygote on that boot uninjected
-/// (`[Monitor: OK, NyaZygisk ...: NO]`, as reported on slower ROMs). 4s keeps the decision inside
-/// that window, so a slow bridge is replaced by the ptrace backend — i.e. the v2.6 behaviour —
-/// instead of arming too late.
-const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(4);
+/// (`[Monitor: OK, NyaZygisk ...: NO]`, as reported on slower ROMs). 3s keeps the decision and
+/// `seize_init_for_ptrace()` fallback comfortably inside `wait_for_monitor`'s 5s window, so a slow
+/// bridge is replaced by the ptrace backend — i.e. the v2.6 behaviour — instead of arming too late.
+const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(3);
 const TOKEN_PIDFD_MASK: u64 = 0xffff_ffff_0000_0000;
 
 // Unified Linux UAPI `__NR_pidfd_open = 434` across aarch64, arm, x86_64, x86, and riscv64.
@@ -79,6 +82,8 @@ const SYS_PIDFD_OPEN: libc::c_long = 434;
 
 const MAX_CTL_PAYLOAD_LEN: usize = 65536;
 const CTL_HEADER_LEN: usize = 8;
+const MAX_CTL_DATAGRAMS_PER_TICK: usize = 64;
+const MAX_INIT_EVENTS_PER_TICK: usize = 64;
 
 fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: `pidfd_open(pid, 0)` returns a new CLOEXEC fd (Linux 5.3+) or `-1` with errno.
@@ -135,6 +140,8 @@ pub fn run_monitor(work_dir: &Path) -> i32 {
 
 struct AppMonitor {
     work_dir: PathBuf,
+    boot_salt: String,
+    use_legacy_bridge: bool,
     epoll_fd: OwnedFd,
     signal_fd: OwnedFd,
     timer_fd: OwnedFd,
@@ -150,6 +157,8 @@ struct AppMonitor {
     allow_ptrace_recovery: bool,
     bootstrap_started: Option<Instant>,
     bootstrap_abort_sent: bool,
+    injecting_sentinel_active: bool,
+    init_reconfig_injector: Option<i32>,
     resumed_orphan_zygote: bool,
     status_tracker: StatusTracker,
     zn_targets: Vec<ZnTargetRule>,
@@ -176,6 +185,41 @@ impl Drop for AppMonitor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectingSentinelState {
+    Absent,
+    SameBoot,
+    PreviousBootCrash,
+}
+
+fn classify_injecting_sentinel(
+    sentinel_content: Option<&str>,
+    current_boot_id: &str,
+) -> InjectingSentinelState {
+    let Some(raw) = sentinel_content else {
+        return InjectingSentinelState::Absent;
+    };
+    let recorded = raw.trim();
+    if !recorded.is_empty() && !current_boot_id.is_empty() && recorded == current_boot_id {
+        InjectingSentinelState::SameBoot
+    } else {
+        InjectingSentinelState::PreviousBootCrash
+    }
+}
+
+fn inspect_injecting_sentinel(
+    work_dir: &Path,
+    current_boot_id: &str,
+) -> (InjectingSentinelState, String) {
+    let sentinel_path = work_dir.join(INIT_INJECTING_SENTINEL);
+    if fs::symlink_metadata(&sentinel_path).is_err() {
+        return (InjectingSentinelState::Absent, String::new());
+    }
+    let raw = crate::utils::read_small_file_nofollow(&sentinel_path).unwrap_or_default();
+    let state = classify_injecting_sentinel(Some(&raw), current_boot_id);
+    (state, raw.trim().to_string())
+}
+
 fn acquire_monitor_lock(work_dir: &Path) -> io::Result<OwnedFd> {
     let lock_path = work_dir.join(MONITOR_LOCK_NAME);
     let fd = open(
@@ -185,7 +229,18 @@ fn acquire_monitor_lock(work_dir: &Path) -> io::Result<OwnedFd> {
     )
     .map_err(io::Error::from)?;
     flock(&fd, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
-    Ok(fd)
+
+    let mut file = fs::File::from(fd);
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    let pid = std::process::id() as i32;
+    if let Some(start_ticks) = process_start_ticks(pid) {
+        writeln!(file, "{pid} {start_ticks}")?;
+        file.flush()?;
+    } else {
+        log::warn!("failed to read process start_ticks for monitor pid {pid}");
+    }
+    Ok(OwnedFd::from(file))
 }
 
 fn create_sweep_timer() -> io::Result<OwnedFd> {
@@ -206,8 +261,8 @@ fn create_sweep_timer() -> io::Result<OwnedFd> {
     Ok(tfd)
 }
 
-fn bind_control_socket(work_dir: &Path) -> io::Result<OwnedFd> {
-    let name = crate::utils::monitor_socket_name(&work_dir.to_string_lossy());
+fn bind_control_socket(work_dir: &Path, boot_salt: &str) -> io::Result<OwnedFd> {
+    let name = crate::utils::monitor_socket_name_with_salt(&work_dir.to_string_lossy(), boot_salt);
     let addr = SocketAddrUnix::new_abstract_name(name.as_bytes()).map_err(io::Error::from)?;
     let sock = socket_with(
         AddressFamily::UNIX,
@@ -216,6 +271,8 @@ fn bind_control_socket(work_dir: &Path) -> io::Result<OwnedFd> {
         None,
     )
     .map_err(io::Error::from)?;
+    // Authenticate every control datagram via kernel SCM_CREDENTIALS (root uid == 0 only).
+    sockopt::set_socket_passcred(&sock, true).map_err(io::Error::from)?;
     bind(&sock, &addr).map_err(io::Error::from)?;
     Ok(sock)
 }
@@ -223,6 +280,9 @@ fn bind_control_socket(work_dir: &Path) -> io::Result<OwnedFd> {
 impl AppMonitor {
     fn prepare(work_dir: &Path, module_dir: &Path) -> io::Result<Self> {
         let ownership_lock = acquire_monitor_lock(work_dir)?;
+        // Publish or reuse the per-boot socket salt under `init_monitor.lock` before
+        // deriving any daemon, monitor, or init-bridge abstract socket names.
+        let boot_salt = crate::utils::ensure_boot_salt(&work_dir.to_string_lossy());
 
         #[cfg(target_pointer_width = "64")]
         const IS_64BIT: bool = true;
@@ -230,7 +290,7 @@ impl AppMonitor {
         const IS_64BIT: bool = false;
 
         let mut status_tracker = StatusTracker::load(work_dir, module_dir, IS_64BIT)?;
-        let abi = ZygoteAbiManager::new(module_dir, work_dir, IS_64BIT);
+        let abi = ZygoteAbiManager::new(module_dir, work_dir, &boot_salt, IS_64BIT);
         status_tracker.update(
             MonitorTracingState::Tracing,
             MonitorBackendKind::Bootstrapping,
@@ -259,6 +319,8 @@ impl AppMonitor {
 
         Ok(Self {
             work_dir: work_dir.to_path_buf(),
+            boot_salt,
+            use_legacy_bridge: false,
             epoll_fd,
             signal_fd,
             timer_fd,
@@ -274,6 +336,8 @@ impl AppMonitor {
             allow_ptrace_recovery: false,
             bootstrap_started: None,
             bootstrap_abort_sent: false,
+            injecting_sentinel_active: false,
+            init_reconfig_injector: None,
             resumed_orphan_zygote: false,
             status_tracker,
             zn_targets: Vec::new(),
@@ -392,7 +456,7 @@ impl AppMonitor {
             self.sync_status();
             return true;
         }
-        let sock = match bind_control_socket(&self.work_dir) {
+        let sock = match bind_control_socket(&self.work_dir, &self.boot_salt) {
             Ok(s) => s,
             Err(e) => {
                 log::error!("bind control socket failed: {}", e);
@@ -431,12 +495,50 @@ impl AppMonitor {
         self.sync_status();
     }
 
+    fn arm_injecting_sentinel(&mut self) {
+        let boot_id = crate::utils::read_current_boot_id();
+        let payload = format!("{boot_id}\n");
+        let sentinel_path = self.work_dir.join(INIT_INJECTING_SENTINEL);
+        if let Err(e) =
+            crate::utils::atomic_write_secure_file(&sentinel_path, payload.as_bytes(), 0o600)
+        {
+            log::warn!(
+                "failed to write init-agent bootloop sentinel {}: {}",
+                sentinel_path.display(),
+                e
+            );
+        } else {
+            self.injecting_sentinel_active = true;
+        }
+    }
+
+    fn clear_injecting_sentinel(&mut self, reason: &str) {
+        if !self.injecting_sentinel_active {
+            return;
+        }
+        self.injecting_sentinel_active = false;
+        let sentinel_path = self.work_dir.join(INIT_INJECTING_SENTINEL);
+        if let Err(e) = crate::utils::remove_file_if_exists_sync(&sentinel_path) {
+            log::warn!(
+                "failed to remove init-agent sentinel {} ({}): {}",
+                sentinel_path.display(),
+                reason,
+                e
+            );
+        } else {
+            log::info!("cleared init-agent bootloop sentinel ({})", reason);
+        }
+    }
+
     fn enter_ptrace_fallback(
         &mut self,
         reason: &str,
         attempted_agent: bool,
         allow_mapped_fallback: bool,
     ) -> bool {
+        // Leaving `--init-agent` mode safely: clear any armed `.injecting` sentinel so a later
+        // normal reboot will not mistake a ptrace-fallback session for an init crash.
+        self.clear_injecting_sentinel("entered ptrace fallback");
         // Closing `init_event_fd` makes any resident `libsys_bridge.so` in PID 1 immediately hit
         // `ECONNREFUSED` on `sendto(MSG_DONTWAIT)` and act as a non-blocking pass-through, so we
         // can safely fall back to `PTRACE_SEIZE` on PID 1 instead of leaving NyaZygisk dead.
@@ -500,8 +602,63 @@ impl AppMonitor {
             return;
         }
 
+        if !bridge_mapped_in_init {
+            let current_boot_id = crate::utils::read_current_boot_id();
+            let (sentinel_state, prev_boot_id) =
+                inspect_injecting_sentinel(&self.work_dir, &current_boot_id);
+            if sentinel_state == InjectingSentinelState::PreviousBootCrash {
+                let recorded_display = if prev_boot_id.is_empty() {
+                    "<empty>"
+                } else {
+                    prev_boot_id.as_str()
+                };
+                let current_display = if current_boot_id.is_empty() {
+                    "<unknown>"
+                } else {
+                    current_boot_id.as_str()
+                };
+                let abort_msg = format!(
+                    "previous init-agent PID 1 injection did not complete before reboot (recorded_boot_id={recorded_display}, current_boot_id={current_display}); falling back to ptrace\n"
+                );
+                let abort_path = self.work_dir.join(INIT_ABORT_MSG);
+                if let Err(e) = crate::utils::atomic_write_secure_file(
+                    &abort_path,
+                    abort_msg.as_bytes(),
+                    0o600,
+                ) {
+                    log::warn!("failed to write {}: {}", abort_path.display(), e);
+                }
+                let sentinel_path = self.work_dir.join(INIT_INJECTING_SENTINEL);
+                if let Err(e) = crate::utils::remove_file_if_exists_sync(&sentinel_path) {
+                    log::warn!("failed to remove stale {}: {}", sentinel_path.display(), e);
+                }
+                log::error!(
+                    "detected stale {} from previous boot ({}); skipping --init-agent and falling back to ptrace",
+                    INIT_INJECTING_SENTINEL,
+                    recorded_display
+                );
+                if self.enter_ptrace_fallback(
+                    "previous init-agent boot failure detected",
+                    false,
+                    false,
+                ) {
+                    self.event_loop();
+                }
+                self.ensure_exit_status_recorded();
+                return;
+            }
+        }
+
         let work_dir_str = self.work_dir.to_string_lossy();
-        match bind_abstract_event_socket(&work_dir_str) {
+        let use_legacy_bridge = bridge_mapped_in_init
+            && !crate::utils::has_current_boot_bridge_v2_marker(&self.work_dir);
+        self.use_legacy_bridge = use_legacy_bridge;
+        if use_legacy_bridge {
+            log::info!(
+                "resident pre-v2.7.1 init bridge detected in PID 1; binding legacy event socket until reboot"
+            );
+        }
+        match bind_abstract_event_socket(&work_dir_str, &self.boot_salt, use_legacy_bridge) {
             Ok(ev_sock) => {
                 if let Err(e) = epoll::add(
                     &self.epoll_fd,
@@ -536,6 +693,7 @@ impl AppMonitor {
             }
         }
 
+        self.arm_injecting_sentinel();
         match spawn_tracer_process(
             self.abi.tracer_path(),
             &self.work_dir,
@@ -650,6 +808,10 @@ impl AppMonitor {
             log::error!("read signalfd: {}", e);
             return;
         }
+        self.drain_waited_children();
+    }
+
+    fn drain_waited_children(&mut self) {
         loop {
             let mut status: libc::c_int = 0;
             // SAFETY: Single-threaded monitor central child/tracee reaper.
@@ -674,6 +836,23 @@ impl AppMonitor {
     }
 
     fn reap_finished_injectors(&mut self) {
+        if let Some(reconfig_pid) = self.init_reconfig_injector {
+            let mut status: libc::c_int = 0;
+            let done = loop {
+                // SAFETY: Non-blocking reap check on tracked PID 1 reconfigure child.
+                let r = unsafe {
+                    libc::waitpid(reconfig_pid, &raw mut status, libc::WNOHANG | libc::__WALL)
+                };
+                if r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break r;
+            };
+            if done == reconfig_pid {
+                self.handle_waited_pid(reconfig_pid, status);
+            }
+        }
+
         let tracked_zygote: Vec<i32> = self.ptrace_bus.zygote_injectors.keys().copied().collect();
         for injector in tracked_zygote {
             let mut status: libc::c_int = 0;
@@ -705,11 +884,22 @@ impl AppMonitor {
     }
 
     fn handle_waited_pid(&mut self, pid: i32, status: i32) {
-        // Role 1: Bootstrap & Zygote/Aux injector children.
+        // Role 1: Bootstrap, PID 1 reconfigure, and Zygote/Aux injector children.
         if self.ptrace_bus.init_injector == Some(pid) {
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 self.ptrace_bus.init_injector = None;
                 self.finish_bootstrap(status);
+            }
+            return;
+        }
+        if self.init_reconfig_injector == Some(pid) {
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.init_reconfig_injector = None;
+                log::info!(
+                    "init bridge reconfigure injector {} finished ({})",
+                    pid,
+                    parse_wait_status(status)
+                );
             }
             return;
         }
@@ -792,8 +982,16 @@ impl AppMonitor {
             .map_or(0, |t| t.elapsed().as_millis());
         let exited_ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_OK;
         if !exited_ok {
-            let allow_mapped_fallback =
-                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_MAPPED_ONLY;
+            let rollback_failed =
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_ROLLBACK_FAILED;
+            if rollback_failed {
+                log::error!(
+                    "init bridge bootstrap reported TRACE_ROLLBACK_FAILED ({}ms); refusing further --init-agent retries and falling back to ptrace",
+                    elapsed_ms
+                );
+            }
+            let allow_mapped_fallback = rollback_failed
+                || (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == TRACE_MAPPED_ONLY);
             let reason = format!("bootstrap {} ({}ms)", parse_wait_status(status), elapsed_ms);
             if !self.enter_ptrace_fallback(&reason, true, allow_mapped_fallback) {
                 self.should_exit = true;
@@ -809,12 +1007,24 @@ impl AppMonitor {
             return;
         }
         self.backend = MonitorBackendKind::Agent;
+        if !self.use_legacy_bridge
+            && let Err(e) = crate::utils::write_bridge_v2_marker(&self.work_dir)
+        {
+            log::warn!("failed to write {}: {}", BRIDGE_V2_MARKER_NAME, e);
+        }
         if !self.publish_ready() {
+            self.clear_injecting_sentinel("bootstrap succeeded; control socket unavailable");
             self.mark_stopped_on_failure("control socket unavailable");
             self.should_exit = true;
             return;
         }
         let existing_zygotes = self.abi.live_zygote_pids();
+        if !existing_zygotes.is_empty() {
+            // On late-load/hotinstall where Zygote is already running, PID 1 may never emit a
+            // BeforeExec event before the next normal reboot, so clear the sentinel once PID 1
+            // bootstrap has cleanly completed. Cold boot keeps it armed until the first event.
+            self.clear_injecting_sentinel("bootstrap succeeded with existing zygote");
+        }
         let (preexisting_zygotes, spawned_during_bootstrap) = classify_bootstrap_zygotes(
             &existing_zygotes,
             process_start_ticks(std::process::id() as i32),
@@ -922,7 +1132,7 @@ impl AppMonitor {
             return;
         }
         self.reap_finished_injectors();
-        if self.abi.has_pending_injections() {
+        if self.abi.has_pending_injections() || self.init_reconfig_injector.is_some() {
             return;
         }
         let live_zygotes = self.abi.live_zygote_pids();
@@ -997,16 +1207,24 @@ impl AppMonitor {
             .init_event_fd
             .as_ref()
             .map(rustix::fd::AsRawFd::as_raw_fd);
+        let sig_fd_raw = rustix::fd::AsRawFd::as_raw_fd(&self.signal_fd);
         let tracing_state = self.tracing_state;
         let ptrace_bus = &mut self.ptrace_bus;
         let mut reaped_during_wait = Vec::new();
+        let mut saw_verified_init_event = false;
+        let mut saw_sigchld = false;
 
         let result = {
             let mut poll_step = || {
+                // SAFETY: `sig_fd_raw` belongs to `self.signal_fd`, which lives across `rearm`.
+                let sig_borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(sig_fd_raw) };
+                if matches!(drain_signalfd(sig_borrowed), Ok(true)) {
+                    saw_sigchld = true;
+                }
                 if let Some(raw_fd) = init_ev_fd_raw {
                     // SAFETY: `raw_fd` belongs to `self.init_event_fd`, which lives across `rearm`.
                     let borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(raw_fd) };
-                    loop {
+                    for _ in 0..MAX_INIT_EVENTS_PER_TICK {
                         match recv_verified_event(borrowed, get_ppid) {
                             Ok(RecvPoll::Empty) | Err(_) => break,
                             Ok(RecvPoll::Ignored) => continue,
@@ -1015,6 +1233,7 @@ impl AppMonitor {
                                 path,
                                 peer,
                             })) => {
+                                saw_verified_init_event = true;
                                 if tracing_state == MonitorTracingState::Tracing {
                                     let attached = ptrace_bus.adopt_exec_child(pid, tracing_state);
                                     log::info!(
@@ -1029,6 +1248,7 @@ impl AppMonitor {
                                 }
                             }
                             Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, .. })) => {
+                                saw_verified_init_event = true;
                                 reaped_during_wait.push(pid);
                             }
                         }
@@ -1037,9 +1257,15 @@ impl AppMonitor {
             };
             self.abi.rearm(true, &mut temp_aux, &mut poll_step)
         };
-        self.ptrace_bus.aux_injectors.extend(temp_aux);
+        if saw_verified_init_event {
+            self.clear_injecting_sentinel("verified init_bridge event received");
+        }
+        let _ = self.track_timed_out_rearm_injectors(temp_aux);
         for reaped_pid in reaped_during_wait {
             let _ = self.abi.notify_reaped(reaped_pid);
+        }
+        if saw_sigchld {
+            self.drain_waited_children();
         }
 
         self.sync_status();
@@ -1054,8 +1280,36 @@ impl AppMonitor {
         }
     }
 
+    fn track_timed_out_rearm_injectors(&mut self, timed_out: BTreeSet<i32>) -> bool {
+        if timed_out.is_empty() {
+            return false;
+        }
+        let live_zygotes = self.abi.live_zygote_pids();
+        let mut tracked_zygote_injector = false;
+        for child_pid in timed_out {
+            if let Some(&target_zpid) = live_zygotes
+                .iter()
+                .find(|&&zpid| get_tracer_pid(zpid) == child_pid)
+            {
+                log::warn!(
+                    "rearm: keeping timed-out zygote injector {} (target pid {}) tracked in zygote_injectors",
+                    child_pid,
+                    target_zpid
+                );
+                self.ptrace_bus
+                    .zygote_injectors
+                    .insert(child_pid, target_zpid);
+                self.abi.begin_injection(target_zpid);
+                tracked_zygote_injector = true;
+            } else {
+                self.ptrace_bus.aux_injectors.insert(child_pid);
+            }
+        }
+        tracked_zygote_injector
+    }
+
     fn drain_init_events(&mut self) {
-        loop {
+        for _ in 0..MAX_INIT_EVENTS_PER_TICK {
             let Some(ref ev_sock) = self.init_event_fd else {
                 break;
             };
@@ -1064,6 +1318,7 @@ impl AppMonitor {
                 Ok(RecvPoll::Empty) => break,
                 Ok(RecvPoll::Ignored) => continue,
                 Ok(RecvPoll::Event(VerifiedInitEvent::BeforeExec { pid, path, peer })) => {
+                    self.clear_injecting_sentinel("verified init_bridge event received");
                     if self.tracing_state == MonitorTracingState::Tracing {
                         let attached = self.ptrace_bus.adopt_exec_child(pid, self.tracing_state);
                         log::info!(
@@ -1078,6 +1333,7 @@ impl AppMonitor {
                     }
                 }
                 Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, status })) => {
+                    self.clear_injecting_sentinel("verified init_bridge event received");
                     self.on_zygote_exited(pid);
                     log::trace!("init bridge reaped pid {} status {}", pid, status);
                 }
@@ -1126,6 +1382,9 @@ impl AppMonitor {
         log::info!("prepare for exit ...");
         self.recovery.cancel();
         self.allow_ptrace_recovery = false;
+        if self.backend != MonitorBackendKind::Bootstrapping {
+            self.clear_injecting_sentinel("clean monitor exit");
+        }
         // Remove a stale file socket left by pre-abstract releases.
         let _ = fs::remove_file(self.work_dir.join(MONITOR_SOCKET_NAME));
         self.tracing_state = MonitorTracingState::Exiting;
@@ -1137,10 +1396,20 @@ impl AppMonitor {
     fn request_rearm(&mut self) -> RearmResult {
         log::info!("rearm requested");
 
+        self.reap_finished_injectors();
+        if let Some(reconfig_pid) = self.init_reconfig_injector {
+            log::info!(
+                "rearm deferred while PID 1 reconfigure injector {} is still running",
+                reconfig_pid
+            );
+            return RearmResult::Deferred;
+        }
+
         let targets_changed = self.sync_zn_targets();
         if targets_changed
             && self.backend == MonitorBackendKind::Agent
             && self.ptrace_bus.init_injector.is_none()
+            && self.init_reconfig_injector.is_none()
             && get_tracer_pid(1) <= 0
             && has_library_mapped(1, BRIDGE_LIB_NAME)
             && let Ok(child_pid) = spawn_tracer_process(
@@ -1151,31 +1420,37 @@ impl AppMonitor {
                 true,
             )
         {
-            self.ptrace_bus.aux_injectors.insert(child_pid);
+            self.init_reconfig_injector = Some(child_pid);
         }
 
         if self.tracing_state != MonitorTracingState::Tracing {
             self.request_start();
         }
 
-        self.reap_finished_injectors();
-
-        // Drain init events during bounded attach waits using full `adopt_exec_child` + `notify_reaped`.
+        // Drain init events and signalfd during bounded attach waits.
         let mut temp_aux = BTreeSet::new();
         let init_ev_fd_raw = self
             .init_event_fd
             .as_ref()
             .map(rustix::fd::AsRawFd::as_raw_fd);
+        let sig_fd_raw = rustix::fd::AsRawFd::as_raw_fd(&self.signal_fd);
         let tracing_state = self.tracing_state;
         let ptrace_bus = &mut self.ptrace_bus;
         let mut reaped_during_wait = Vec::new();
+        let mut saw_verified_init_event = false;
+        let mut saw_sigchld = false;
 
         let result = {
             let mut poll_step = || {
+                // SAFETY: `sig_fd_raw` belongs to `self.signal_fd`, which lives across `rearm`.
+                let sig_borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(sig_fd_raw) };
+                if matches!(drain_signalfd(sig_borrowed), Ok(true)) {
+                    saw_sigchld = true;
+                }
                 if let Some(raw_fd) = init_ev_fd_raw {
                     // SAFETY: `raw_fd` belongs to `self.init_event_fd`, which lives across `rearm`.
                     let borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(raw_fd) };
-                    loop {
+                    for _ in 0..MAX_INIT_EVENTS_PER_TICK {
                         match recv_verified_event(borrowed, get_ppid) {
                             Ok(RecvPoll::Empty) | Err(_) => break,
                             Ok(RecvPoll::Ignored) => continue,
@@ -1184,6 +1459,7 @@ impl AppMonitor {
                                 path,
                                 peer,
                             })) => {
+                                saw_verified_init_event = true;
                                 if tracing_state == MonitorTracingState::Tracing {
                                     let attached = ptrace_bus.adopt_exec_child(pid, tracing_state);
                                     log::info!(
@@ -1198,6 +1474,7 @@ impl AppMonitor {
                                 }
                             }
                             Ok(RecvPoll::Event(VerifiedInitEvent::ChildReaped { pid, .. })) => {
+                                saw_verified_init_event = true;
                                 reaped_during_wait.push(pid);
                             }
                         }
@@ -1206,12 +1483,25 @@ impl AppMonitor {
             };
             self.abi.rearm(false, &mut temp_aux, &mut poll_step)
         };
-        self.ptrace_bus.aux_injectors.extend(temp_aux);
+        if saw_verified_init_event {
+            self.clear_injecting_sentinel("verified init_bridge event received");
+        }
+        let timed_out_zygote_injector = self.track_timed_out_rearm_injectors(temp_aux);
         for reaped_pid in reaped_during_wait {
             let _ = self.abi.notify_reaped(reaped_pid);
         }
+        if saw_sigchld {
+            self.drain_waited_children();
+        }
 
         if result == RearmResult::Failed {
+            if timed_out_zygote_injector {
+                log::warn!(
+                    "rearm: zygote injector still in flight after attach timeout; keeping monitor active"
+                );
+                self.sync_status();
+                return RearmResult::Injecting;
+            }
             self.request_stop("rearm failed");
             return result;
         }
@@ -1227,23 +1517,36 @@ impl AppMonitor {
     }
 
     fn drain_control_socket(&mut self) {
-        loop {
+        let mut cmsg_buf = [MaybeUninit::uninit(); cmsg_space!(ScmCredentials(1))];
+        for _ in 0..MAX_CTL_DATAGRAMS_PER_TICK {
             let recv_outcome = {
                 let Some(ref sock) = self.ctl_sock_fd else {
                     break;
                 };
                 let mut iov = [IoSliceMut::new(&mut self.ctl_buf)];
-                let mut anc = RecvAncillaryBuffer::default();
-                recvmsg(
+                let mut anc = RecvAncillaryBuffer::new(&mut cmsg_buf);
+                match recvmsg(
                     sock,
                     &mut iov,
                     &mut anc,
                     RecvFlags::DONTWAIT | RecvFlags::TRUNC,
-                )
+                ) {
+                    Ok(m) => {
+                        let mut cred_opt = None;
+                        for item in anc.drain() {
+                            if let RecvAncillaryMessage::ScmCredentials(cred) = item {
+                                cred_opt = Some(cred);
+                                break;
+                            }
+                        }
+                        Ok((m, cred_opt))
+                    }
+                    Err(err) => Err(err),
+                }
             };
 
-            let msg = match recv_outcome {
-                Ok(m) => m,
+            let (msg, cred_opt) = match recv_outcome {
+                Ok(pair) => pair,
                 Err(err) if err == rustix::io::Errno::INTR => continue,
                 Err(err) if err == rustix::io::Errno::AGAIN => break,
                 Err(err) => {
@@ -1252,11 +1555,27 @@ impl AppMonitor {
                 }
             };
 
-            if msg.flags.contains(ReturnFlags::TRUNC) || msg.bytes < 4 {
+            if msg.flags.contains(ReturnFlags::TRUNC)
+                || msg.flags.contains(ReturnFlags::CTRUNC)
+                || msg.bytes < 4
+            {
                 log::error!(
                     "SocketHandler: invalid or truncated datagram (bytes={}, flags={:?})",
                     msg.bytes,
                     msg.flags
+                );
+                continue;
+            }
+
+            let Some(cred) = cred_opt else {
+                log::warn!("SocketHandler: rejected control datagram without SCM_CREDENTIALS");
+                continue;
+            };
+            if cred.uid.as_raw() != 0 {
+                log::warn!(
+                    "SocketHandler: rejected control datagram from non-root uid {} (pid {})",
+                    cred.uid.as_raw(),
+                    cred.pid.as_raw_nonzero().get()
                 );
                 continue;
             }
@@ -1416,5 +1735,104 @@ mod tests {
 
         let _ = epoll::delete(&ep, &pfd);
         let _ = child.wait();
+    }
+
+    #[test]
+    fn control_socket_receives_scm_credentials_via_passcred() {
+        let work_dir = PathBuf::from(format!("/tmp/nya_ctl_cred_test_{}", std::process::id()));
+        let salt = "0123456789abcdef0123456789abcdef";
+        let rx = bind_control_socket(&work_dir, salt).unwrap();
+
+        let name = crate::utils::monitor_socket_name_with_salt(&work_dir.to_string_lossy(), salt);
+        let dst = SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap();
+        let tx = socket_with(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let payload = (MonitorCommand::Start as i32).to_ne_bytes();
+        sendto(&tx, &payload, SendFlags::empty(), &dst).unwrap();
+
+        let mut buf = [0u8; 16];
+        let mut iov = [IoSliceMut::new(&mut buf)];
+        let mut cmsg_buf = [MaybeUninit::uninit(); cmsg_space!(ScmCredentials(1))];
+        let mut anc = RecvAncillaryBuffer::new(&mut cmsg_buf);
+        let msg = recvmsg(&rx, &mut iov, &mut anc, RecvFlags::DONTWAIT | RecvFlags::TRUNC).unwrap();
+        assert_eq!(msg.bytes, 4);
+        let mut got_cred = None;
+        for item in anc.drain() {
+            if let RecvAncillaryMessage::ScmCredentials(cred) = item {
+                got_cred = Some(cred);
+                break;
+            }
+        }
+        let cred = got_cred.expect("SO_PASSCRED must attach SCM_CREDENTIALS");
+        assert_eq!(cred.pid.as_raw_nonzero().get(), std::process::id() as i32);
+        assert_eq!(cred.uid.as_raw(), unsafe { libc::geteuid() });
+    }
+
+    #[test]
+    fn injecting_sentinel_distinguishes_same_boot_from_previous_boot_crash() {
+        let cur = "11111111-2222-3333-4444-555555555555";
+        let old = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        assert_eq!(
+            classify_injecting_sentinel(None, cur),
+            InjectingSentinelState::Absent
+        );
+        assert_eq!(
+            classify_injecting_sentinel(Some(&format!("{cur}\n")), cur),
+            InjectingSentinelState::SameBoot
+        );
+        assert_eq!(
+            classify_injecting_sentinel(Some(&format!("{old}\n")), cur),
+            InjectingSentinelState::PreviousBootCrash
+        );
+        // Truncated/empty sentinel or unknown current boot_id fails safe to PreviousBootCrash.
+        assert_eq!(
+            classify_injecting_sentinel(Some(""), cur),
+            InjectingSentinelState::PreviousBootCrash
+        );
+        assert_eq!(
+            classify_injecting_sentinel(Some(&format!("{cur}\n")), ""),
+            InjectingSentinelState::PreviousBootCrash
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "nyazygisk_injecting_sentinel_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            inspect_injecting_sentinel(&dir, cur),
+            (InjectingSentinelState::Absent, String::new())
+        );
+
+        let sentinel = dir.join(INIT_INJECTING_SENTINEL);
+        crate::utils::atomic_write_secure_file(&sentinel, format!("{cur}\n").as_bytes(), 0o600)
+            .unwrap();
+        assert_eq!(
+            inspect_injecting_sentinel(&dir, cur),
+            (InjectingSentinelState::SameBoot, cur.to_string())
+        );
+
+        crate::utils::atomic_write_secure_file(&sentinel, format!("{old}\n").as_bytes(), 0o600)
+            .unwrap();
+        assert_eq!(
+            inspect_injecting_sentinel(&dir, cur),
+            (InjectingSentinelState::PreviousBootCrash, old.to_string())
+        );
+
+        crate::utils::remove_file_if_exists_sync(&sentinel).unwrap();
+        assert_eq!(
+            inspect_injecting_sentinel(&dir, cur),
+            (InjectingSentinelState::Absent, String::new())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

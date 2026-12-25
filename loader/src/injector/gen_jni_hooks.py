@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 
+import os
+import sys
+
 primitives = ['jint', 'jboolean', 'jlong']
 
 class JType:
@@ -66,7 +69,8 @@ class JNIHook(Method):
         return ''
 
     def orig_method(self, name, i):
-        return f'reinterpret_cast<{self.ret.type.cpp}(*)(JNIEnv *env, jclass clazz, {self.cpp()})>(g_hook->{name}_methods[{i}].fnPtr)'
+        params = f'JNIEnv *env, jclass clazz, {self.cpp()}' if self.args else 'JNIEnv *env, jclass clazz'
+        return f'reinterpret_cast<{self.ret.type.cpp}(*)({params})>(g_hook->{name}_methods[{i}].fnPtr)'
 
 def ind(i):
     return '\n' + '    ' * i
@@ -81,8 +85,9 @@ jlongArray = JArray(jlong)
 void = JType('void', 'V')
 
 class ForkAndSpec(JNIHook):
-    def __init__(self, ver, args):
+    def __init__(self, ver, args, arg_exprs = None):
         super().__init__(ver, Return('ctx.pid', jint), args)
+        self.arg_exprs = arg_exprs or {}
 
     def base_name(self):
         return 'nativeForkAndSpecialize'
@@ -94,12 +99,15 @@ class ForkAndSpec(JNIHook):
         decl = ''
         decl += ind(3) + self.init_args()
         for a in self.args:
-            if a.set_arg:
+            if a.name in self.arg_exprs:
+                decl += ind(3) + f'args.{a.name} = {self.arg_exprs[a.name]};'
+            elif a.set_arg:
                 decl += ind(3) + f'args.{a.name} = &{a.name};'
         decl += ind(3) + 'ZygiskContext ctx(env, &args);'
         decl += ind(3) + f'ctx.{self.base_name()}_pre();'
+        call_args = f'env, clazz, {self.name_list()}' if self.args else 'env, clazz'
         decl += ind(3) + self.orig_method(name, i) + '('
-        decl += ind(4) + f'env, clazz, {self.name_list()}'
+        decl += ind(4) + call_args
         decl += ind(3) + ');'
         decl += ind(3) + f'ctx.{self.base_name()}_post();'
         return decl
@@ -118,6 +126,25 @@ class ForkServer(ForkAndSpec):
 
     def init_args(self):
         return 'ServerSpecializeArgs_v1 args(uid, gid, gids, runtime_flags, permitted_capabilities, effective_capabilities);'
+
+class ZygoteInitMount(JNIHook):
+    def __init__(self, ver, method_name, args):
+        self._base_name = method_name
+        super().__init__(ver, Return('', void), args)
+
+    def base_name(self):
+        return self._base_name
+
+    def body(self, name, i):
+        call_args = f'env, clazz, {self.name_list()}' if self.args else 'env, clazz'
+        decl = ''
+        decl += ind(3) + 'const auto mount_init_guard = g_hook != nullptr'
+        decl += ind(4) + '? g_hook->enter_zygote_mount_init()'
+        decl += ind(4) + ': HookContext::ScopedZygoteMountInit{};'
+        decl += ind(3) + self.orig_method(name, i) + '('
+        decl += ind(4) + call_args
+        decl += ind(3) + ');'
+        return decl
 
 # Common args
 uid = Argument('uid', jint)
@@ -179,11 +206,25 @@ fas_u = ForkAndSpec('u', [uid, gid, gids, runtime_flags, rlimits, mount_external
     nice_name, fds_to_close, fds_to_ignore, is_child_zygote, instruction_set, app_data_dir, is_top_app,
     pkg_data_info_list, whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides])
 
-# Android 17 added a use_fifo_ui boolean after is_top_app
+# Android 17 added use_fifo_ui after is_top_app; Samsung API <= 36 (One UI 8 / B)
+# shares the exact same JNI signature with an extra boolean inserted BEFORE is_top_app.
+# Disambiguate at runtime inside a single entry so RegisterNatives can never clobber it.
 fas_c = ForkAndSpec('c', [uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
     nice_name, fds_to_close, fds_to_ignore, is_child_zygote, instruction_set, app_data_dir, is_top_app,
     use_fifo_ui, pkg_data_info_list, whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs,
-    mount_sysprop_overrides])
+    mount_sysprop_overrides],
+    arg_exprs={'is_top_app': 'is_samsung_b_zygote() ? &use_fifo_ui : &is_top_app'})
+
+# OEM variants appending a trailing jstring parameter (seen in ZN 1.5.3-880/891)
+fas_u_oem_str = ForkAndSpec('u_oem_str', [uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
+    nice_name, fds_to_close, fds_to_ignore, is_child_zygote, instruction_set, app_data_dir, is_top_app,
+    pkg_data_info_list, whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs,
+    mount_sysprop_overrides, Anon(jstring)])
+
+fas_c_oem_str = ForkAndSpec('c_oem_str', [uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
+    nice_name, fds_to_close, fds_to_ignore, is_child_zygote, instruction_set, app_data_dir, is_top_app,
+    use_fifo_ui, pkg_data_info_list, whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs,
+    mount_sysprop_overrides, Anon(jstring)])
 
 # Android 17 QPR2 inserted cgroup_uid between uid and gid
 fas_c_qpr2 = ForkAndSpec('c_qpr2', [uid, cgroup_uid, gid, gids, runtime_flags, rlimits, mount_external,
@@ -203,11 +244,6 @@ fas_samsung_o = ForkAndSpec('samsung_o', [uid, gid, gids, runtime_flags, rlimits
 fas_samsung_p = ForkAndSpec('samsung_p', [uid, gid, gids, runtime_flags, rlimits, mount_external,
     se_info, Anon(jint), Anon(jint), nice_name, fds_to_close, fds_to_ignore, is_child_zygote,
     instruction_set, app_data_dir])
-
-fas_samsung_b = ForkAndSpec('samsung_b', [uid, gid, gids, runtime_flags, rlimits, mount_external,
-    se_info, nice_name, fds_to_close, fds_to_ignore, is_child_zygote, instruction_set, app_data_dir,
-    Anon(jboolean), is_top_app, pkg_data_info_list, whitelisted_data_info_list,
-    mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides])
 
 fas_grapheneos_u = ForkAndSpec('grapheneos_u', [uid, gid, gids, runtime_flags, rlimits, mount_external,
     se_info, nice_name, fds_to_close, fds_to_ignore, is_child_zygote, instruction_set, app_data_dir,
@@ -240,6 +276,12 @@ spec_u = SpecApp('u', [uid, gid, gids, runtime_flags, rlimits, mount_external, s
     is_child_zygote, instruction_set, app_data_dir, is_top_app, pkg_data_info_list,
     whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides])
 
+# OEM variant appending a trailing jstring parameter (seen in ZN 1.5.3-880/891)
+spec_u_oem_str = SpecApp('u_oem_str', [uid, gid, gids, runtime_flags, rlimits, mount_external, se_info,
+    nice_name, is_child_zygote, instruction_set, app_data_dir, is_top_app, pkg_data_info_list,
+    whitelisted_data_info_list, mount_data_dirs, mount_storage_dirs, mount_sysprop_overrides,
+    Anon(jstring)])
+
 # Android 17 QPR2 inserted cgroup_uid between uid and gid; Android 17 itself keeps the u signature
 spec_c_qpr2 = SpecApp('c_qpr2', [uid, cgroup_uid, gid, gids, runtime_flags, rlimits, mount_external,
     se_info, nice_name, is_child_zygote, instruction_set, app_data_dir, is_top_app, pkg_data_info_list,
@@ -269,14 +311,30 @@ server_l = ForkServer('l', [uid, gid, gids, runtime_flags, rlimits,
 server_samsung_q = ForkServer('samsung_q', [uid, gid, gids, runtime_flags, Anon(jint), Anon(jint), rlimits,
     permitted_capabilities, effective_capabilities])
 
+# Zygote early mount namespace init hooks (one matches per Android version)
+init_mount_o = ZygoteInitMount('o', 'nativeUnmountStorageOnInit', [])
+init_mount_r = ZygoteInitMount('r', 'nativeInitNativeState', [Anon(jboolean)])
+init_mount_t = ZygoteInitMount('t', 'nativeInitNativeState', [Anon(jint), Anon(jint)])
+
 def gen_jni_def(name, methods):
+    seen = {}
+    for m in methods:
+        key = (m.base_name(), m.jni())
+        if key in seen:
+            raise AssertionError(
+                f'Duplicate JNI signature in {name}_methods: {key[0]}{key[1]} '
+                f'({seen[key]} vs {m.name})'
+            )
+        seen[key] = m.name
+
     decl = ''
     decl += ind(0) + f'std::array<JNINativeMethod, {len(methods)}> {name}_methods = {{{{'
     for i, m in enumerate(methods):
+        params = f'JNIEnv *env, jclass clazz, {m.cpp()}' if m.args else 'JNIEnv *env, jclass clazz'
         decl += ind(1) + '{'
         decl += ind(2) + f'"{m.base_name()}",'
         decl += ind(2) + f'"{m.jni()}",'
-        decl += ind(2) + f'(void *) +[] [[clang::no_stack_protector]] (JNIEnv *env, jclass clazz, {m.cpp()}) static -> {m.ret.type.cpp} {{'
+        decl += ind(2) + f'(void *) +[] [[clang::no_stack_protector]] ({params}) static -> {m.ret.type.cpp} {{'
         decl += m.body(name, i)
         if m.ret.value:
             decl += ind(3) + f'return {m.ret.value};'
@@ -287,14 +345,31 @@ def gen_jni_def(name, methods):
 
     return decl
 
-with open('jni_hooks.hpp', 'w') as f:
-    f.write('// Generated by gen_jni_hooks.py\n')
 
-    f.write(gen_jni_def('zygote', [
-        fas_l, fas_o, fas_p, fas_q_alt, fas_r, fas_u, fas_c, fas_c_qpr2, fas_samsung_m, fas_samsung_n,
-        fas_samsung_o, fas_samsung_p, fas_samsung_b, fas_grapheneos_u, fas_grapheneos_17,
-        fas_grapheneos_17_qpr2, spec_q, spec_q_alt, spec_r, spec_u, spec_c_qpr2, spec_samsung_q,
-        spec_grapheneos_u, spec_grapheneos_17, spec_grapheneos_17_qpr2, server_l,
-        server_samsung_q]))
+def render_header():
+    parts = [
+        '// Generated by gen_jni_hooks.py\n',
+        gen_jni_def('zygote', [
+            fas_l, fas_o, fas_p, fas_q_alt, fas_r, fas_u, fas_u_oem_str, fas_c, fas_c_oem_str,
+            fas_c_qpr2, fas_samsung_m, fas_samsung_n, fas_samsung_o, fas_samsung_p,
+            fas_grapheneos_u, fas_grapheneos_17, fas_grapheneos_17_qpr2,
+            spec_q, spec_q_alt, spec_r, spec_u, spec_u_oem_str, spec_c_qpr2, spec_samsung_q,
+            spec_grapheneos_u, spec_grapheneos_17, spec_grapheneos_17_qpr2,
+            server_l, server_samsung_q, init_mount_o, init_mount_r, init_mount_t]),
+        '\n',
+    ]
+    return ''.join(parts)
 
-    f.write('\n')
+
+if __name__ == '__main__':
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'jni_hooks.hpp')
+    generated = render_header()
+    if '--check' in sys.argv[1:]:
+        with open(out_path, 'r', encoding='utf-8', newline='') as f:
+            existing = f.read()
+        if existing != generated:
+            sys.stderr.write(f'{out_path} is out of date; regenerate with gen_jni_hooks.py\n')
+            sys.exit(1)
+    else:
+        with open(out_path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(generated)

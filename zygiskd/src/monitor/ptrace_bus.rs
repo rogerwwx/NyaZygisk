@@ -16,7 +16,7 @@ use crate::monitor::proc_utils::{
 use crate::monitor::status::MonitorTracingState;
 use crate::zn_config::{self, ZnTargetRule};
 use rustix::fd::{BorrowedFd, FromRawFd, OwnedFd};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::mem::size_of;
 use std::path::PathBuf;
@@ -141,6 +141,39 @@ pub fn seize_init_for_ptrace() -> bool {
     false
 }
 
+const AUX_CIRCUIT_WINDOW: Duration = Duration::from_secs(30);
+const AUX_CIRCUIT_MAX_EVENTS: usize = 10;
+const HALT_STOP_TIMEOUT: Duration = Duration::from_millis(500);
+const HALT_STOP_POLL_STEP: Duration = Duration::from_millis(2);
+
+#[derive(Default)]
+struct AuxCircuitBreaker {
+    history: BTreeMap<String, VecDeque<Instant>>,
+    tripped_logged: BTreeSet<String>,
+}
+
+impl AuxCircuitBreaker {
+    /// Records an injection attempt for `program` at `now`.
+    /// Returns `(allowed, first_trip_in_cooldown)`.
+    fn check_and_record(&mut self, program: &str, now: Instant) -> (bool, bool) {
+        let queue = self.history.entry(program.to_string()).or_default();
+        while let Some(&front) = queue.front() {
+            if now.saturating_duration_since(front) >= AUX_CIRCUIT_WINDOW {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= AUX_CIRCUIT_MAX_EVENTS {
+            let first_trip = self.tripped_logged.insert(program.to_string());
+            return (false, first_trip);
+        }
+        self.tripped_logged.remove(program);
+        queue.push_back(now);
+        (true, false)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CandidateStepEffects {
     pub request_stop: Option<&'static str>,
@@ -158,6 +191,7 @@ pub struct PtraceBus {
     work_dir: PathBuf,
     deadlines: BTreeMap<i32, Instant>,
     detaching: BTreeSet<i32>,
+    aux_circuit: AuxCircuitBreaker,
 }
 
 impl PtraceBus {
@@ -171,6 +205,7 @@ impl PtraceBus {
             work_dir,
             deadlines: BTreeMap::new(),
             detaching: BTreeSet::new(),
+            aux_circuit: AuxCircuitBreaker::default(),
         }
     }
 
@@ -202,7 +237,11 @@ impl PtraceBus {
         self.candidates.insert(pid);
         self.deadlines
             .insert(pid, Instant::now() + Duration::from_secs(2));
-        if get_clean_program(pid) != get_clean_program(1)
+        let child_prog = get_clean_program(pid);
+        let init_prog = get_clean_program(1);
+        if !child_prog.is_empty()
+            && !init_prog.is_empty()
+            && child_prog != init_prog
             && sys_ptrace(PTRACE_INTERRUPT, pid, 0, 0).is_ok()
         {
             self.detaching.insert(pid);
@@ -578,6 +617,20 @@ impl PtraceBus {
         };
 
         let tracer_path: PathBuf = if is_hyos_spawner || is_artd || is_zn_other {
+            let (allowed, first_trip) = self
+                .aux_circuit
+                .check_and_record(&clean_prog, Instant::now());
+            if !allowed {
+                if first_trip {
+                    log::warn!(
+                        "circuit breaker tripped for {} ({} attempts in {}s); skipping injection until cooldown",
+                        clean_prog,
+                        AUX_CIRCUIT_MAX_EVENTS,
+                        AUX_CIRCUIT_WINDOW.as_secs()
+                    );
+                }
+                return false;
+            }
             let Some(p) = abi.prepare_aux_injection() else {
                 log::error!("daemon unavailable, skipping {} {}", target_label, pid);
                 return false;
@@ -612,9 +665,25 @@ impl PtraceBus {
         let _ = sys_ptrace(PTRACE_CONT, pid, 0, 0);
 
         let mut halt_status: libc::c_int = 0;
+        let mut halted = false;
+        let mut exited = false;
+        let halt_deadline = Instant::now() + HALT_STOP_TIMEOUT;
         loop {
-            // SAFETY: Synchronous wait on the specific tracee `pid` for the `SIGSTOP` we just sent.
-            let waited = unsafe { libc::waitpid(pid, &mut halt_status, libc::__WALL) };
+            // SAFETY: Non-blocking bounded wait on the specific tracee `pid` for the `SIGSTOP` we sent.
+            let waited =
+                unsafe { libc::waitpid(pid, &mut halt_status, libc::__WALL | libc::WNOHANG) };
+            if waited == 0 {
+                if Instant::now() >= halt_deadline {
+                    log::error!(
+                        "target {} did not enter SIGSTOP within {}ms; aborting halt to avoid blocking monitor",
+                        pid,
+                        HALT_STOP_TIMEOUT.as_millis()
+                    );
+                    break;
+                }
+                thread::sleep(HALT_STOP_POLL_STEP);
+                continue;
+            }
             if waited == -1 {
                 if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
@@ -622,9 +691,11 @@ impl PtraceBus {
                 break;
             }
             if stopped_with(halt_status, libc::SIGSTOP, 0) {
+                halted = true;
                 break;
             }
             if libc::WIFEXITED(halt_status) || libc::WIFSIGNALED(halt_status) {
+                exited = true;
                 break;
             }
             if libc::WIFSTOPPED(halt_status) {
@@ -647,13 +718,25 @@ impl PtraceBus {
             break;
         }
 
-        if stopped_with(halt_status, libc::SIGSTOP, 0) {
+        if halted {
             log::trace!(
                 "target {} halted, detaching monitor to allow injector seize",
                 pid
             );
             if let Err(e) = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGSTOP as usize) {
-                log::error!("detach target {}: {}", pid, e);
+                log::error!(
+                    "detach target {} with SIGSTOP failed: {}; skipping injector spawn",
+                    pid,
+                    e
+                );
+                // SAFETY: Best-effort resume so a still-stopped target does not hang boot.
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                }
+                if is_zygote {
+                    effects.schedule_recovery = true;
+                }
+                return false;
             }
 
             if is_hyos_spawner || is_artd || is_zn_other {
@@ -693,11 +776,65 @@ impl PtraceBus {
                 pid,
                 parse_wait_status(halt_status)
             );
-            let _ = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGCONT as usize);
+            if !exited {
+                let _ = sys_ptrace(PTRACE_DETACH, pid, 0, libc::SIGCONT as usize);
+                // SAFETY: Ensure target is resumed if SIGSTOP arrived after deadline.
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                }
+            }
             if is_zygote {
                 effects.schedule_recovery = true;
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aux_circuit_breaker_trips_at_threshold_and_recovers_after_window() {
+        let mut cb = AuxCircuitBreaker::default();
+        let t0 = Instant::now();
+        let svc = "/vendor/bin/sample_daemon";
+
+        for i in 0..AUX_CIRCUIT_MAX_EVENTS {
+            let t = t0 + Duration::from_secs(i as u64);
+            assert_eq!(cb.check_and_record(svc, t), (true, false));
+        }
+
+        // 11th event within 30s trips the breaker and triggers a one-shot warning.
+        assert_eq!(
+            cb.check_and_record(svc, t0 + Duration::from_secs(10)),
+            (false, true)
+        );
+        // Subsequent events during cooldown remain blocked without spamming warnings.
+        assert_eq!(
+            cb.check_and_record(svc, t0 + Duration::from_secs(15)),
+            (false, false)
+        );
+        // Other services stay unaffected.
+        assert_eq!(
+            cb.check_and_record("/system_ext/bin/hyos_spawner", t0 + Duration::from_secs(15)),
+            (true, false)
+        );
+
+        // Once the oldest timestamp ages past 30s, the breaker allows one new attempt.
+        let after_window = t0 + AUX_CIRCUIT_WINDOW;
+        assert_eq!(cb.check_and_record(svc, after_window), (true, false));
+        // If another burst immediately exceeds the threshold again, it re-trips cleanly.
+        assert_eq!(
+            cb.check_and_record(svc, after_window + Duration::from_millis(10)),
+            (false, true)
+        );
     }
 }

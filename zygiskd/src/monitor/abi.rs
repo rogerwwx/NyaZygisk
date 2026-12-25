@@ -49,7 +49,7 @@ pub struct ZygoteAbiManager {
 }
 
 impl ZygoteAbiManager {
-    pub fn new(module_dir: &Path, work_dir: &Path, is_64bit: bool) -> Self {
+    pub fn new(module_dir: &Path, work_dir: &Path, boot_salt: &str, is_64bit: bool) -> Self {
         let abi_name = if is_64bit { "64" } else { "32" };
         let program_path = if is_64bit {
             "/system/bin/app_process64"
@@ -66,8 +66,11 @@ impl ZygoteAbiManager {
         } else {
             "bin/zygiskd32"
         });
-        let cp_sock_name =
-            crate::utils::daemon_socket_name_for_abi(&work_dir.to_string_lossy(), is_64bit);
+        let cp_sock_name = crate::utils::daemon_socket_name_for_abi_with_salt(
+            &work_dir.to_string_lossy(),
+            boot_salt,
+            is_64bit,
+        );
 
         Self {
             abi_name,
@@ -223,7 +226,16 @@ impl ZygoteAbiManager {
         if self.status.daemon_pid != -1 {
             // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
             let probe = unsafe { libc::kill(self.status.daemon_pid, 0) };
-            if probe == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let probe_esrch =
+                probe == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let is_zombie = !probe_esrch && get_process_state(self.status.daemon_pid) == 'Z';
+            if is_zombie {
+                // SAFETY: Reap zombie child if it belongs to this monitor; harmless ECHILD otherwise.
+                unsafe {
+                    libc::waitpid(self.status.daemon_pid, std::ptr::null_mut(), libc::WNOHANG);
+                }
+            }
+            if probe_esrch || is_zombie {
                 self.status.daemon_pid = -1;
                 self.status.daemon_running = false;
                 self.zygote_pids.clear();

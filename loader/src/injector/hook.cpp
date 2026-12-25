@@ -1,14 +1,19 @@
+#include <android/api-level.h>
 #include <cstring>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
+#include <strings.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <sys/resource.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #include <unwind.h>
+#include <array>
 #include <atomic>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <lsplt.hpp>
@@ -128,6 +133,25 @@ DCL_HOOK_FUNC(static char *, strdup, const char *str) {
     return old_strdup(str);
 }
 
+namespace {
+
+// Preserves caller errno across hook side effects.
+class ScopedErrno {
+public:
+    ScopedErrno() noexcept : saved_(errno) {}
+    ~ScopedErrno() noexcept { errno = saved_; }
+
+    ScopedErrno(const ScopedErrno &) = delete;
+    ScopedErrno &operator=(const ScopedErrno &) = delete;
+    ScopedErrno(ScopedErrno &&) = delete;
+    ScopedErrno &operator=(ScopedErrno &&) = delete;
+
+private:
+    int saved_;
+};
+
+}  // namespace
+
 // Skip actual fork and return cached result (including fork failure) if applicable
 DCL_HOOK_FUNC(int, fork) {
     if (g_ctx && g_ctx->fork_attempted) {
@@ -136,7 +160,7 @@ DCL_HOOK_FUNC(int, fork) {
     }
     const bool yuki_fork = zn::hook::prepareFork();
     const int pid = old_fork();
-    const int saved_errno = errno;
+    ScopedErrno restore_errno;
     if (yuki_fork) {
         if (pid == 0) {
             zn::hook::afterForkChild();
@@ -144,50 +168,52 @@ DCL_HOOK_FUNC(int, fork) {
             zn::hook::afterForkParent();
         }
     }
-    errno = saved_errno;
     return pid;
 }
 
-// Unmount stuffs in the process's private mount namespace
+[[nodiscard]] static bool maybe_switch_to_clean_ns() {
+    if (g_ctx == nullptr || !g_ctx->is_child() ||
+        g_ctx->has_flag(SERVER_FORK_AND_SPECIALIZE | MOUNT_NS_UPDATED)) {
+        return false;
+    }
+    g_ctx->flags |= MOUNT_NS_UPDATED;
+    const bool force_unmount = g_ctx->has_flag(DO_FORCE_UNMOUNT);
+    const bool revert_unmount =
+        (g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) == 0 &&
+        g_ctx->has_flag(DO_REVERT_UNMOUNT);
+    if (!force_unmount && !revert_unmount) {
+        return false;
+    }
+    return ZygiskContext::switch_to_clean_mount_namespace(g_ctx->has_flag(IS_CHILD_ZYGOTE));
+}
+
+// Switch qualifying child processes into the daemon's Clean mount namespace before
+// unshare(CLONE_NEWNS), and serialize zygote's own early mount-init unshare across ABIs.
 DCL_HOOK_FUNC(static int, unshare, int flags) {
-    int saved_errno = errno;
-    bool fallback_clean_after_unshare = false;
-    if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE) &&
-        !(g_ctx->flags & MOUNT_NS_UPDATED)) {
-        g_ctx->flags |= MOUNT_NS_UPDATED;
-        bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
-                              (g_ctx->flags & DO_REVERT_UNMOUNT);
-        if (!should_unmount && g_hook->zygote_unmounted_times > 0) {
-            ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Root);
-        }
-        if (should_unmount) {
-            // Always switch to the daemon's cached Clean namespace BEFORE old_unshare():
-            // 1. zygiskd keeps Clean refreshed on-demand whenever PID 1 gains late root/module
-            //    mounts (e.g. LSPosed dex2oat wrappers or overlays that aborted zygote unmount),
-            //    so relying on zygote's bounded scan rounds is no longer needed.
-            // 2. Performing setns() before old_unshare(CLONE_NEWNS) lets copy_mnt_ns() assign
-            //    fresh, contiguous Mount IDs with zero post-unshare umount2() gaps and without
-            //    ever touching /proc/self/mountinfo in the app child.
-            if (!ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean)) {
-                // Emergency fallback when the daemon's Clean namespace is unavailable:
-                // detach leftover mounts in the child's private namespace after unshare().
-                fallback_clean_after_unshare = true;
+    {
+        ScopedErrno restore_errno;
+        if (flags & CLONE_NEWNS) {
+            if (g_hook != nullptr && g_hook->in_zygote_mount_init()) {
+                g_hook->acquire_unshare_lock();
+            } else {
+                static_cast<void>(maybe_switch_to_clean_ns());
             }
         }
     }
+    return old_unshare(flags);
+}
 
-    errno = saved_errno;
-    const int ret = old_unshare(flags);
-    if (ret == 0 && fallback_clean_after_unshare) {
-        const int post_errno = errno;
-        if (ZygiskContext::clean_module_mount_traces()) {
-            // Re-clone the cleaned mount table so copy_mnt_ns() allocates fresh
-            // contiguous Mount IDs without post-unshare umount2() gaps.
-            (void) old_unshare(CLONE_NEWNS);
-        }
-        errno = post_errno;
+// Fallback for isolated / webview_zygote / MOUNT_EXTERNAL_NONE processes that drop
+// privileges via setresgid() without ever calling unshare(CLONE_NEWNS).
+// Pure setns() (without an extra unshare) preserves stock AOSP's shared-namespace
+// topology so long-lived webview_zygote/app_zygote remain live-cleaned by nsdaemon,
+// while nsdaemon's one-time initial re-unshare already provides contiguous mount IDs.
+DCL_HOOK_FUNC(static int, setresgid, gid_t rgid, gid_t egid, gid_t sgid) {
+    {
+        ScopedErrno restore_errno;
+        static_cast<void>(maybe_switch_to_clean_ns());
     }
-    return ret;
+    return old_setresgid(rgid, egid, sgid);
 }
 
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
@@ -224,7 +250,7 @@ DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *defau
 // it will return to our code which has been unmapped, causing segmentation fault.
 // Instead, we hook `pthread_attr_setstacksize` which will be called when VM daemon threads start.
 DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) {
-    int res = old_pthread_attr_setstacksize((pthread_attr_t *) target, size);
+    int res = old_pthread_attr_setstacksize(static_cast<pthread_attr_t *>(target), size);
 
     if (g_hook != nullptr && g_hook->should_unmap && gettid() == getpid()) {
         // Only perform unloading on the main thread
@@ -263,6 +289,12 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
 
             delete g_hook;
             g_hook = nullptr;
+            // Release LSPlt and idle YukiPLT heap storage before musttail munmap skips .fini_array.
+            static_cast<void>(lsplt::ResetState());
+            zn::hook::trimIdleStorage();
+            // Clear orphaned kCfiUncheckedShadow slots for libzygisk.so right before
+            // unmapping, skipping any 256 KiB granule shared with another exec VMA.
+            clear_cfi_shadow_for_unmap(reinterpret_cast<uintptr_t>(start_addr), block_size);
             // Because both `pthread_attr_setstacksize` and `munmap` have the same function
             // signature, we can use `musttail` to let the compiler reuse our stack frame and thus
             // `munmap` will directly return to the caller of `pthread_attr_setstacksize`.
@@ -330,6 +362,7 @@ ZygiskContext::~ZygiskContext() {
     for (auto &m : modules) {
         m.clearApi();
     }
+    restore_fdsan();
 
     // Cleanup
     //
@@ -340,12 +373,52 @@ ZygiskContext::~ZygiskContext() {
 
     g_hook->should_unmap = true;
     g_hook->restore_zygote_hook(env);
+
+    // Child zygotes (app_zygote / webview_zygote) stay single-threaded and invoke
+    // untrusted ZygotePreload.doPreload() without starting ART daemon threads, so
+    // pthread_attr_setstacksize never fires in them. Perform early teardown now.
+    if (has_flag(IS_CHILD_ZYGOTE)) {
+        const bool must_stay_resident = !g_hook->linker_trace_cleaned || !g_hook->unloader_hooked ||
+                                        modloader::HasLoadedImages() || zn::hasResidentState();
+        if (must_stay_resident) {
+            g_hook->should_unmap = false;
+            g_hook->restore_plt_hook();
+            if (g_hook->should_spoof_maps && g_hook->anonymous_memory_enabled) {
+                spoof_module_maps(true);
+            }
+            if (g_hook->anonymous_memory_enabled) {
+                modloader::WithImagesLocked(
+                    [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
+                    nullptr);
+            }
+            delete g_hook;
+            g_hook = nullptr;
+        } else {
+            // Unhook all libandroid_runtime.so PLT hooks immediately while keeping
+            // libart.so:pthread_attr_setstacksize armed (should_unmap == true) so
+            // isolated children forked later still cleanly musttail munmap when their
+            // ART threads start.
+            g_hook->restore_android_runtime_plt_hooks();
+            if (g_hook->should_spoof_maps && g_hook->anonymous_memory_enabled) {
+                spoof_module_maps(true);
+                g_hook->should_spoof_maps = false;
+            }
+            if (g_hook->anonymous_memory_enabled) {
+                // Anonymizes in-place (preserving [start_addr, start_addr + block_size)).
+                modloader::WithImagesLocked(
+                    [](void *) { spoof_self_library_maps(/*clear_write_permission=*/false); },
+                    nullptr);
+            }
+        }
+    }
 }
 
 // -----------------------------------------------------------------
 
 HookContext::HookContext(void *start_addr, size_t block_size)
-    : start_addr{start_addr}, block_size{block_size} {};
+    : start_addr{start_addr}, block_size{block_size} {}
+
+HookContext::~HookContext() = default;
 
 // -----------------------------------------------------------------
 
@@ -396,6 +469,7 @@ bool HookContext::hook_plt() {
     if (!android_runtime_inode) return false;
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, fork);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, unshare);
+    PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, setresgid);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, strdup);
     PLT_HOOK_REGISTER(android_runtime_dev, android_runtime_inode, property_get);
 
@@ -403,11 +477,11 @@ bool HookContext::hook_plt() {
     if (!committed) LOGE("HookContext::hook_plt failed");
 
     // Remove unhooked methods
-    plt_backup.erase(std::remove_if(plt_backup.begin(), plt_backup.end(),
-                                    [](auto &t) { return *std::get<3>(t) == nullptr; }),
-                     plt_backup.end());
-    return committed && plt_backup.size() == 4 && old_fork && old_unshare && old_strdup &&
-           old_property_get;
+    std::erase_if(plt_backup, [](const auto &t) { return *std::get<3>(t) == nullptr; });
+    if (!old_setresgid) {
+        LOGW("HookContext::hook_plt: setresgid PLT entry not found; relying on unshare hook only");
+    }
+    return committed && old_fork && old_unshare && old_strdup && old_property_get;
 }
 
 bool HookContext::hook_unloader() {
@@ -436,6 +510,7 @@ bool HookContext::hook_unloader() {
 }
 
 void HookContext::restore_plt_hook() {
+    if (plt_backup.empty()) return;
     // Unhook plt_hook
     for (const auto &[dev, inode, sym, old_func] : plt_backup) {
         if (!lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr)) {
@@ -446,7 +521,32 @@ void HookContext::restore_plt_hook() {
     if (!lsplt::CommitHook(cached_map_infos, true)) {
         LOGE("failed to restore plt_hook");
         should_unmap = false;
+    } else {
+        plt_backup.clear();
     }
+}
+
+void HookContext::restore_android_runtime_plt_hooks() {
+    auto *unloader_slot = reinterpret_cast<void **>(&old_pthread_attr_setstacksize);
+    bool registered_any = false;
+    for (const auto &[dev, inode, sym, old_func] : plt_backup) {
+        if (old_func == unloader_slot) continue;
+        if (!lsplt::RegisterHook(dev, inode, sym, *old_func, nullptr)) {
+            LOGE("failed to register plt_hook [%s]", sym);
+            should_unmap = false;
+        } else {
+            registered_any = true;
+        }
+    }
+    if (!registered_any) return;
+    if (!lsplt::CommitHook(cached_map_infos, true)) {
+        LOGE("failed to restore android_runtime plt_hook");
+        should_unmap = false;
+        return;
+    }
+    std::erase_if(plt_backup, [unloader_slot](const auto &entry) {
+        return std::get<3>(entry) != unloader_slot;
+    });
 }
 
 // -----------------------------------------------------------------
@@ -481,6 +581,13 @@ static bool ensure_jni_hook_initialized(JNIEnv *env) {
     return true;
 }
 
+bool is_samsung_b_zygote() noexcept {
+    if (android_get_device_api_level() > 36) return false;
+    char manufacturer[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.product.manufacturer", manufacturer) <= 0) return false;
+    return strcasecmp(manufacturer, "samsung") == 0;
+}
+
 static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods methods) {
     if (env == nullptr || clz == nullptr || methods.empty()) return;
     if (!ensure_jni_hook_initialized(env)) {
@@ -499,10 +606,33 @@ static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods metho
         return;
     }
 
+    struct PendingHook {
+        size_t idx;
+        void *original_fn;
+    };
     vector<JNINativeMethod> hooks;
-    for (auto &native_method : methods) {
+    vector<PendingHook> pending;
+    vector<std::pair<std::string_view, std::string_view>> matched_keys;
+    for (size_t i = 0; i < methods.size(); ++i) {
+        auto &native_method = methods[i];
         // It's useful to allow nullptr function pointer for restoring hook
-        if (!native_method.fnPtr) continue;
+        if (!native_method.fnPtr || !native_method.name || !native_method.signature) continue;
+
+        const std::string_view m_name{native_method.name};
+        const std::string_view m_sig{native_method.signature};
+        bool duplicate = false;
+        for (const auto &[seen_name, seen_sig] : matched_keys) {
+            if (seen_name == m_name && seen_sig == m_sig) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            LOGW("skipping duplicate JNI hook entry %s!%s%s", clz, native_method.name,
+                 native_method.signature);
+            native_method.fnPtr = nullptr;
+            continue;
+        }
 
         auto method_id = env->GetMethodID(clazz, native_method.name, native_method.signature);
         bool is_static = false;
@@ -528,14 +658,31 @@ static void hook_jni_methods_impl(JNIEnv *env, const char *clz, JNIMethods metho
             continue;
         }
         auto artMethod = util::art::ArtMethod::FromReflectedMethod(env, method);
-        hooks.push_back(native_method);
+        if (artMethod == nullptr) {
+            native_method.fnPtr = nullptr;
+            continue;
+        }
         auto original_method = artMethod->GetData();
+        hooks.push_back(native_method);
+        pending.push_back(PendingHook{i, original_method});
+        matched_keys.emplace_back(m_name, m_sig);
         LOGV("replaced %s!%s @%p", clz, native_method.name, original_method);
-        native_method.fnPtr = original_method;
     }
 
     if (!hooks.empty()) {
-        env->RegisterNatives(clazz, hooks.data(), hooks.size());
+        const jint rc = env->RegisterNatives(clazz, hooks.data(), static_cast<jint>(hooks.size()));
+        const bool has_exc = env->ExceptionCheck();
+        if (rc != JNI_OK || has_exc) {
+            if (has_exc) env->ExceptionClear();
+            LOGE("RegisterNatives failed for %s (rc=%d, exc=%d)", clz, rc, has_exc ? 1 : 0);
+            for (const auto &p : pending) {
+                methods[p.idx].fnPtr = nullptr;
+            }
+        } else {
+            for (const auto &p : pending) {
+                methods[p.idx].fnPtr = p.original_fn;
+            }
+        }
     }
     env->DeleteLocalRef(clazz);
 }
@@ -580,8 +727,10 @@ void HookContext::hook_zygote_jni() {
     // resolves per device. If none of a method's variants resolves (e.g. a new OS
     // changed its native signature), that entrypoint is left unhooked and injection
     // silently breaks for the affected process class. Fail loudly instead.
+    const int api_level = android_get_device_api_level();
     for (const char *name :
          {"nativeForkAndSpecialize", "nativeSpecializeAppProcess", "nativeForkSystemServer"}) {
+        if (api_level < 29 && strcmp(name, "nativeSpecializeAppProcess") == 0) continue;
         bool hooked = false;
         for (const auto &method : zygote_methods) {
             if (method.fnPtr != nullptr && strcmp(method.name, name) == 0) {
@@ -591,6 +740,19 @@ void HookContext::hook_zygote_jni() {
         }
         if (!hooked)
             LOGE("no matching signature for %s; injection will not work on this build", name);
+    }
+
+    bool init_mount_hooked = false;
+    for (const auto &method : zygote_methods) {
+        if (method.fnPtr != nullptr &&
+            (strcmp(method.name, "nativeUnmountStorageOnInit") == 0 ||
+             strcmp(method.name, "nativeInitNativeState") == 0)) {
+            init_mount_hooked = true;
+            break;
+        }
+    }
+    if (!init_mount_hooked) {
+        LOGW("no matching signature for zygote mount-init hook; cross-zygote unshare will not be serialized");
     }
 }
 
@@ -611,11 +773,14 @@ bool hook_entry(void *start_addr, size_t block_size) {
 
     uintptr_t reserved_base = 0;
     size_t reserved_size = 0;
-    char tmp_path[256];
-    size_t tmp_len = zygiskd::GetTmpPath(tmp_path, sizeof(tmp_path));
-    g_hook->linker_trace_cleaned = tmp_len > 0 && clean_linker_trace(tmp_path, 1, 0, true,
-                                                                     &reserved_base, &reserved_size);
-    wipe_buffer(tmp_path);
+    {
+        std::array<char, 256> tmp_path{};
+        ScopedWipe wipe_tmp(tmp_path);
+        const size_t tmp_len = zygiskd::GetTmpPath(tmp_path.data(), tmp_path.size());
+        g_hook->linker_trace_cleaned =
+            tmp_len > 0 &&
+            clean_linker_trace(tmp_path.data(), 1, 0, true, &reserved_base, &reserved_size);
+    }
     if (!g_hook->linker_trace_cleaned) {
         LOGE("failed to drop libzygisk.so from linker solist; keeping mapping to prevent "
              "dl_iterate_phdr crashes");
@@ -632,7 +797,7 @@ bool hook_entry(void *start_addr, size_t block_size) {
     } else if (reserved_base != reinterpret_cast<uintptr_t>(start_addr)) {
         LOGW("linker reservation base %p does not match the injected range at %p; keeping the "
              "ptracer's size %zu",
-             (void *) reserved_base, start_addr, block_size);
+             reinterpret_cast<void *>(reserved_base), start_addr, block_size);
     }
     return true;
 }

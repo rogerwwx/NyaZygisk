@@ -10,13 +10,16 @@
 use anyhow::Result;
 use rustix::net::{
     AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
-    sendto, socket, socket_with,
+    sendto, socket_with,
 };
 use rustix::thread as rustix_thread;
+use std::ffi::CString;
 #[cfg(target_os = "android")]
-use std::ffi::{CString, c_char};
+use std::ffi::c_char;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     fs,
     io::{Read, Write},
@@ -58,20 +61,70 @@ macro_rules! debug_select {
 
 // --- SELinux and Android Property Utilities ---
 
+fn write_sockcreate_to(primary: &Path, fallback: &Path, context: &str) -> std::io::Result<()> {
+    // Clearing `/proc/*/attr/sockcreate` requires a non-zero-length write (`"\n"`): `fs::write(p, "")`
+    // issues zero `write(2)` syscalls on procfs and silently leaves the previous label sticky!
+    let payload: &[u8] = if context.is_empty() {
+        b"\n"
+    } else {
+        context.as_bytes()
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(primary)
+        .or_else(|_| fs::OpenOptions::new().write(true).open(fallback))?;
+    file.write_all(payload)
+}
+
+fn thread_sockcreate_paths() -> (PathBuf, PathBuf) {
+    let tid = rustix_thread::gettid().as_raw_nonzero();
+    (
+        PathBuf::from("/proc/thread-self/attr/sockcreate"),
+        PathBuf::from(format!("/proc/self/task/{tid}/attr/sockcreate")),
+    )
+}
+
 /// Sets the SELinux context for socket creation for the current thread.
+/// Passing `""` writes `b"\n"` so the kernel actually clears `sockcreate_sid`.
 pub fn set_socket_create_context(context: &str) -> Result<()> {
-    // Try the modern path first.
-    let path = "/proc/thread-self/attr/sockcreate";
-    if fs::write(path, context).is_ok() {
-        return Ok(());
-    }
-    // Fallback for older kernels.
-    let fallback_path = format!(
-        "/proc/self/task/{}/attr/sockcreate",
-        rustix_thread::gettid().as_raw_nonzero()
-    );
-    fs::write(fallback_path, context)?;
+    let (primary, fallback) = thread_sockcreate_paths();
+    write_sockcreate_to(&primary, &fallback, context)?;
     Ok(())
+}
+
+/// RAII guard that resets `/proc/thread-self/attr/sockcreate` on every exit path (including `?`).
+struct SockcreateResetGuard {
+    primary: PathBuf,
+    fallback: PathBuf,
+    armed: bool,
+}
+
+impl SockcreateResetGuard {
+    fn try_set_to(primary: PathBuf, fallback: PathBuf, context: &str) -> Option<Self> {
+        if context.is_empty() {
+            return None;
+        }
+        write_sockcreate_to(&primary, &fallback, context).ok()?;
+        Some(Self {
+            primary,
+            fallback,
+            armed: true,
+        })
+    }
+
+    fn try_set(context: &str) -> Option<Self> {
+        let (primary, fallback) = thread_sockcreate_paths();
+        Self::try_set_to(primary, fallback, context)
+    }
+}
+
+impl Drop for SockcreateResetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = write_sockcreate_to(&self.primary, &self.fallback, "");
+        }
+    }
 }
 
 /// Gets the current SELinux context of the process.
@@ -224,9 +277,309 @@ pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
     peer_cred(stream).map(|cred| cred.uid)
 }
 
-/// 64-bit FNV-1a hash used to derive abstract socket names shared with the C++ loader.
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+const SYSTEM_FILE_SELINUX_CONTEXT: &[u8] = b"u:object_r:system_file:s0\0";
+static SECURE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn relabel_system_file(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_path`, `"security.selinux"`, and `SYSTEM_FILE_SELINUX_CONTEXT` are NUL-terminated.
+    let rc = unsafe {
+        libc::lsetxattr(
+            c_path.as_ptr(),
+            c"security.selinux".as_ptr(),
+            SYSTEM_FILE_SELINUX_CONTEXT.as_ptr().cast::<libc::c_void>(),
+            SYSTEM_FILE_SELINUX_CONTEXT.len(),
+            0,
+        )
+    };
+    if rc == -1 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM | libc::EACCES)
+        ) {
+            log::warn!("lsetxattr {} -> system_file failed: {}", path.display(), err);
+        }
+    }
+}
+
+fn lchown_root(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; `lchown` never follows symlinks.
+    let rc = unsafe { libc::lchown(c_path.as_ptr(), 0, 0) };
+    if rc == -1 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EPERM | libc::EINVAL | libc::ENOSYS)
+        ) {
+            log::warn!("lchown 0:0 {} failed: {}", path.display(), err);
+        }
+    }
+}
+
+fn sync_parent_dir(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if let Ok(dir) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY)
+        .open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+pub(crate) fn atomic_write_secure_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+
+    let mut tmp_path = None;
+    let mut created_file = None;
+    for _ in 0..8 {
+        let seq = SECURE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.tmp.{}.{}",
+            file_name,
+            std::process::id(),
+            seq
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                created_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, created_file) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary file",
+        ));
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(data)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    relabel_system_file(&tmp_path);
+    lchown_root(&tmp_path);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+pub(crate) fn remove_file_if_exists_sync(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            sync_parent_dir(path);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn read_small_file_nofollow(path: &Path) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut buf = Vec::new();
+    file.take(256).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+/// Reads and trims the current kernel boot UUID from `/proc/sys/kernel/random/boot_id`.
+pub fn read_current_boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Returns `true` iff `s` is exactly 32 lowercase hexadecimal ASCII characters.
+pub fn is_valid_salt_hex(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parses `<boot_id>:<32-lowercase-hex>\n` from a `.salt` file.
+pub fn parse_salt_content(content: &str) -> Option<(&str, &str)> {
+    let line = content.lines().next()?.trim_end_matches('\r');
+    let (boot_id, salt) = line.split_once(':')?;
+    if !is_valid_salt_hex(salt) {
+        return None;
+    }
+    Some((boot_id, salt))
+}
+
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        // SAFETY: Direct Linux `SYS_getrandom` syscall into valid writable slice `buf[filled..]`.
+        // Uses `libc::syscall` rather than `libc::getrandom` so binaries link on Android API < 28.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_getrandom,
+                buf[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - filled,
+                0 as libc::c_uint,
+            )
+        };
+        if rc > 0 {
+            filled += rc as usize;
+            continue;
+        }
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+    if filled == buf.len() {
+        return Ok(());
+    }
+    let mut file = fs::File::open("/dev/urandom")?;
+    file.read_exact(&mut buf[filled..])
+}
+
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn generate_salt_hex(boot_id: &str) -> String {
+    let mut bytes = [0u8; 16];
+    if let Err(e) = fill_random_bytes(&mut bytes) {
+        log::warn!("failed to read OS randomness for socket salt ({}); using fallback mix", e);
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let hi = fnv1a64_domain(b"s0", boot_id, &format!("{}:{}", std::process::id(), now_ns));
+        let lo = fnv1a64_domain(b"s1", boot_id, &format!("{}:{}", now_ns, std::process::id()));
+        return format!("{hi:016x}{lo:016x}");
+    }
+    encode_hex_lower(&bytes)
+}
+
+fn ensure_boot_salt_for_boot(work_dir: &Path, current_boot_id: &str) -> String {
+    let salt_path = work_dir.join(crate::constants::SOCKET_SALT_NAME);
+    if let Some(content) = read_small_file_nofollow(&salt_path)
+        && let Some((stored_boot_id, stored_salt)) = parse_salt_content(&content)
+        && !current_boot_id.is_empty()
+        && stored_boot_id == current_boot_id
+    {
+        return stored_salt.to_owned();
+    }
+
+    let salt = generate_salt_hex(current_boot_id);
+    let payload = format!("{current_boot_id}:{salt}\n");
+    if let Err(e) = atomic_write_secure_file(&salt_path, payload.as_bytes(), 0o600) {
+        log::warn!(
+            "failed to write per-boot socket salt {}: {}",
+            salt_path.display(),
+            e
+        );
+        // Fall back to empty salt so monitor and clients reading `.salt` agree on names.
+        return String::new();
+    }
+    salt
+}
+
+/// Ensures `<work_dir>/.salt` contains a valid 32-hex per-boot random salt for the current
+/// kernel boot, reusing an existing same-boot salt across `hotinstall`/`soft-reboot`.
+///
+/// Must be called while holding `init_monitor.lock` (`AppMonitor::prepare`).
+pub fn ensure_boot_salt(work_dir: &str) -> String {
+    ensure_boot_salt_for_boot(Path::new(work_dir), &read_current_boot_id())
+}
+
+/// Pure reader for `<work_dir>/.salt` (`O_NOFOLLOW`), returning the verified 32-hex salt
+/// or `""` if absent or malformed.
+pub fn read_boot_salt(work_dir: &str) -> String {
+    let salt_path = Path::new(work_dir).join(crate::constants::SOCKET_SALT_NAME);
+    let Some(content) = read_small_file_nofollow(&salt_path) else {
+        return String::new();
+    };
+    parse_salt_content(&content)
+        .map(|(_, salt)| salt.to_owned())
+        .unwrap_or_default()
+}
+
+fn write_bridge_v2_marker_for_boot(work_dir: &Path, boot_id: &str) -> std::io::Result<()> {
+    let path = work_dir.join(crate::constants::BRIDGE_V2_MARKER_NAME);
+    let data = format!("{boot_id}\n");
+    atomic_write_secure_file(&path, data.as_bytes(), 0o600)
+}
+
+fn has_bridge_v2_marker_for_boot(work_dir: &Path, current_boot_id: &str) -> bool {
+    if current_boot_id.is_empty() {
+        return false;
+    }
+    let path = work_dir.join(crate::constants::BRIDGE_V2_MARKER_NAME);
+    let Some(content) = read_small_file_nofollow(&path) else {
+        return false;
+    };
+    content
+        .lines()
+        .next()
+        .map(|l| l.trim_end_matches('\r'))
+        == Some(current_boot_id)
+}
+
+/// Records `<work_dir>/.bridge_v2` tagged with the current kernel `boot_id` (`0600`, atomic).
+pub fn write_bridge_v2_marker(work_dir: &Path) -> std::io::Result<()> {
+    write_bridge_v2_marker_for_boot(work_dir, &read_current_boot_id())
+}
+
+/// Returns `true` if `<work_dir>/.bridge_v2` exists and matches the current kernel `boot_id`.
+pub fn has_current_boot_bridge_v2_marker(work_dir: &Path) -> bool {
+    has_bridge_v2_marker_for_boot(work_dir, &read_current_boot_id())
+}
+
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -234,16 +587,44 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Abstract name of a daemon control stream socket for `workdir` and ABI:
-/// `nz_cp{32|64}_<16 lowercase hex>` (without the leading NUL rustix adds).
-pub fn daemon_socket_name_for_abi(workdir: &str, is_64bit: bool) -> String {
-    let abi = if is_64bit { "64" } else { "32" };
-    format!("nz_cp{}_{:016x}", abi, fnv1a64(workdir.as_bytes()))
+/// 64-bit FNV-1a hash used to derive abstract socket names shared with the C++ loader.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_update(0xcbf2_9ce4_8422_2325, bytes)
 }
 
-/// Abstract name of the daemon control stream socket matching this process's ABI.
-pub fn daemon_socket_name(workdir: &str) -> String {
-    daemon_socket_name_for_abi(workdir, cfg!(target_pointer_width = "64"))
+/// Domain-separated 64-bit FNV-1a hash over `domain || \0 || workdir || \0 || salt`.
+/// Must stay bit-for-bit identical to C++ `Fnv1a64Domain` in `loader/src/`.
+pub fn fnv1a64_domain(domain: &[u8], workdir: &str, salt: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv1a64_update(hash, domain);
+    hash = fnv1a64_update(hash, b"\0");
+    hash = fnv1a64_update(hash, workdir.as_bytes());
+    hash = fnv1a64_update(hash, b"\0");
+    fnv1a64_update(hash, salt.as_bytes())
+}
+
+fn format_salted_socket_name(dom_hi: &[u8], dom_lo: &[u8], workdir: &str, salt: &str) -> String {
+    format!(
+        "{:016x}{:016x}",
+        fnv1a64_domain(dom_hi, workdir, salt),
+        fnv1a64_domain(dom_lo, workdir, salt),
+    )
+}
+
+/// Prefix-free 32-hex abstract name of a daemon control stream socket for `workdir`,
+/// explicit `salt`, and ABI (`d64a`/`d64b` for 64-bit, `d32a`/`d32b` for 32-bit).
+pub fn daemon_socket_name_for_abi_with_salt(workdir: &str, salt: &str, is_64bit: bool) -> String {
+    if is_64bit {
+        format_salted_socket_name(b"d64a", b"d64b", workdir, salt)
+    } else {
+        format_salted_socket_name(b"d32a", b"d32b", workdir, salt)
+    }
+}
+
+/// Prefix-free 32-hex abstract name of the daemon control stream socket matching this
+/// process's ABI using an explicit `salt`.
+pub fn daemon_socket_name_with_salt(workdir: &str, salt: &str) -> String {
+    daemon_socket_name_for_abi_with_salt(workdir, salt, cfg!(target_pointer_width = "64"))
 }
 
 /// Connects to an abstract stream socket by name (without the leading NUL).
@@ -259,16 +640,37 @@ pub fn connect_abstract_stream(name: &str) -> Result<UnixStream> {
     Ok(UnixStream::from(sock))
 }
 
-/// Abstract name of the monitor control datagram socket for `workdir`:
-/// `nz_mo_<16 lowercase hex>`.
+/// Prefix-free 32-hex abstract name of the monitor control datagram socket using an explicit `salt`.
+pub fn monitor_socket_name_with_salt(workdir: &str, salt: &str) -> String {
+    format_salted_socket_name(b"mo0a", b"mo0b", workdir, salt)
+}
+
+/// Prefix-free 32-hex abstract name of the monitor control datagram socket, reading `.salt` from `workdir`.
 pub fn monitor_socket_name(workdir: &str) -> String {
-    format!("nz_mo_{:016x}", fnv1a64(workdir.as_bytes()))
+    let salt = read_boot_salt(workdir);
+    monitor_socket_name_with_salt(workdir, &salt)
+}
+
+/// Prefix-free 32-hex abstract name of the v2.7.1+ init-bridge event datagram socket (`ev0a`/`ev0b`).
+pub fn init_bridge_socket_name_with_salt(workdir: &str, salt: &str) -> String {
+    format_salted_socket_name(b"ev0a", b"ev0b", workdir, salt)
+}
+
+/// Legacy v2.7.0 init-bridge event datagram socket name (`sb_ev_<16 lowercase hex>`), retained
+/// for same-boot hot-install compatibility while a pre-v2.7.1 `libsys_bridge.so` stays resident in PID 1.
+pub fn legacy_init_bridge_socket_name(workdir: &str) -> String {
+    format!("sb_ev_{:016x}", fnv1a64(workdir.as_bytes()))
 }
 
 /// Creates a `UnixListener` bound to an abstract UNIX socket name (no filesystem entry).
 pub fn unix_listener_abstract(name: &str) -> Result<UnixListener> {
     let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
-    let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
     bind(&socket, &addr)?;
     listen(&socket, 128)?;
     Ok(UnixListener::from(socket))
@@ -276,13 +678,19 @@ pub fn unix_listener_abstract(name: &str) -> Result<UnixListener> {
 
 /// Sends a datagram packet to an abstract Unix socket by name (without the leading NUL).
 pub fn unix_datagram_sendto(name: &str, buf: &[u8]) -> Result<()> {
-    let _ = set_socket_create_context(&get_current_attr().unwrap_or_default());
+    let _sockcreate_guard = get_current_attr()
+        .ok()
+        .filter(|attr| !attr.is_empty())
+        .and_then(|attr| SockcreateResetGuard::try_set(&attr));
     let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
-    let socket = socket(AddressFamily::UNIX, SocketType::DGRAM, None)?;
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
     connect(&socket, &addr)?;
-    let res = sendto(socket, buf, SendFlags::empty(), &addr);
-    let _ = set_socket_create_context("");
-    res?;
+    sendto(socket, buf, SendFlags::empty(), &addr)?;
     Ok(())
 }
 
@@ -307,10 +715,22 @@ pub fn hide_cmdline() {
     else {
         return;
     };
-    // SAFETY: plain prctl(2) calls with integer arguments; failures are harmless.
+    // SAFETY: plain prctl(2) calls with all 5 c_ulong arguments; failures are harmless.
     unsafe {
-        let _ = libc::prctl(PR_SET_MM, PR_SET_MM_ARG_START, arg_end, 0, 0);
-        let _ = libc::prctl(PR_SET_MM, PR_SET_MM_ARG_END, arg_end, 0, 0);
+        let _ = libc::prctl(
+            PR_SET_MM,
+            PR_SET_MM_ARG_START,
+            arg_end,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+        let _ = libc::prctl(
+            PR_SET_MM,
+            PR_SET_MM_ARG_END,
+            arg_end,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
     }
 }
 
@@ -425,6 +845,80 @@ pub fn recv_fd_cloexec(sockfd: RawFd) -> std::io::Result<OwnedFd> {
             "no SCM_RIGHTS file descriptor attached",
         )
     })
+}
+
+/// Sets `FD_CLOEXEC` on an inherited file descriptor (e.g. a control socket whose
+/// close-on-exec flag was cleared in `pre_exec` before `exec`).
+pub fn set_fd_cloexec(fd: RawFd) {
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fcntl(F_GETFD / F_SETFD)` on a valid descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+fn set_socket_sndtimeo(fd: RawFd, timeout: std::time::Duration) -> std::io::Result<()> {
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    // SAFETY: `tv` is a valid `libc::timeval` passed by pointer with its exact byte length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const tv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Sends a single byte over a connected socket with `MSG_NOSIGNAL` under a temporary
+/// `SO_SNDTIMEO` deadline, restoring `SO_SNDTIMEO` to `0` (blocking) before returning.
+pub fn send_byte_with_timeout(
+    fd: RawFd,
+    byte: u8,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    let _ = set_socket_sndtimeo(fd, timeout);
+    let send_res = loop {
+        // SAFETY: `byte` is a valid 1-byte buffer; `MSG_NOSIGNAL` prevents `SIGPIPE`.
+        let n = unsafe {
+            libc::send(
+                fd,
+                (&raw const byte).cast::<libc::c_void>(),
+                1,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if n == 1 {
+            break Ok(());
+        }
+        if n == 0 {
+            break Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "peer closed socket while sending ack byte",
+            ));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break Err(err);
+    };
+    let _ = set_socket_sndtimeo(fd, std::time::Duration::ZERO);
+    send_res
 }
 
 // --- FFI for Android System APIs ---
@@ -567,5 +1061,128 @@ mod tests {
         std::fs::File::from(r2).read_exact(&mut b2).unwrap();
         assert_eq!(b1[0], 0x11);
         assert_eq!(b2[0], 0x22);
+    }
+
+    #[test]
+    fn salted_abstract_socket_name_vectors_match_cpp_contract() {
+        let workdir = "/data/system_de/0/.nz";
+        let salt = "0123456789abcdef0123456789abcdef";
+
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+
+        let d64 = daemon_socket_name_for_abi_with_salt(workdir, salt, true);
+        let d32 = daemon_socket_name_for_abi_with_salt(workdir, salt, false);
+        let mo0 = monitor_socket_name_with_salt(workdir, salt);
+        let ev0 = init_bridge_socket_name_with_salt(workdir, salt);
+        let ev0_legacy = legacy_init_bridge_socket_name(workdir);
+        let d64_empty = daemon_socket_name_for_abi_with_salt(workdir, "", true);
+
+        assert_eq!(d64, "199b72ba5b762043aa9d7005b65cf098");
+        assert_eq!(d32, "f90f72d06b5e0e2cf7fc6301916437d7");
+        assert_eq!(mo0, "c030c72c45d32ae92525e2e257edba62");
+        assert_eq!(ev0, "5fc64b7f5a92fdac5eb33bb080992757");
+        assert_eq!(ev0_legacy, "sb_ev_2c60faf3474c6f76");
+        assert_eq!(d64_empty, "56cbd2bc42f80953686b301904ae1288");
+
+        for name in [&d64, &d32, &mo0, &ev0, &d64_empty] {
+            assert_eq!(name.len(), 32);
+            assert!(is_valid_salt_hex(name));
+            assert!(!name.contains("nz_"));
+            assert!(!name.contains("sb_ev_"));
+        }
+    }
+
+    #[test]
+    fn salt_parsing_validation_and_per_boot_lifecycle() {
+        assert_eq!(
+            parse_salt_content("boot-uuid-1:0123456789abcdef0123456789abcdef\n"),
+            Some(("boot-uuid-1", "0123456789abcdef0123456789abcdef"))
+        );
+        assert_eq!(
+            parse_salt_content(":0123456789abcdef0123456789abcdef\r\n"),
+            Some(("", "0123456789abcdef0123456789abcdef"))
+        );
+        assert_eq!(parse_salt_content("boot-uuid-1:0123456789ABCDEF0123456789abcdef\n"), None);
+        assert_eq!(parse_salt_content("boot-uuid-1:0123456789abcdef\n"), None);
+        assert_eq!(parse_salt_content("boot-uuid-1:0123456789abcdef0123456789abcdef00\n"), None);
+        assert_eq!(parse_salt_content("missing-colon\n"), None);
+        assert_eq!(parse_salt_content(""), None);
+
+        let dir = std::env::temp_dir().join(format!("nyazygisk_salt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(read_boot_salt(&dir.to_string_lossy()), "");
+
+        // First call creates valid 32-hex salt and 0600 file.
+        let s1 = ensure_boot_salt_for_boot(&dir, "boot-a");
+        assert!(is_valid_salt_hex(&s1));
+        assert_eq!(read_boot_salt(&dir.to_string_lossy()), s1);
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(dir.join(crate::constants::SOCKET_SALT_NAME))
+                .unwrap()
+                .permissions(),
+        ) & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Same boot_id reuses the exact same salt (hotinstall / soft-reboot stability).
+        let s2 = ensure_boot_salt_for_boot(&dir, "boot-a");
+        assert_eq!(s2, s1);
+
+        // New boot_id rotates to a fresh 32-hex salt.
+        let s3 = ensure_boot_salt_for_boot(&dir, "boot-b");
+        assert!(is_valid_salt_hex(&s3));
+        assert_ne!(s3, s1);
+        assert_eq!(read_boot_salt(&dir.to_string_lossy()), s3);
+
+        // Corrupted .salt is regenerated cleanly.
+        fs::write(dir.join(crate::constants::SOCKET_SALT_NAME), "boot-b:not-hex\n").unwrap();
+        assert_eq!(read_boot_salt(&dir.to_string_lossy()), "");
+        let s4 = ensure_boot_salt_for_boot(&dir, "boot-b");
+        assert!(is_valid_salt_hex(&s4));
+        assert_eq!(read_boot_salt(&dir.to_string_lossy()), s4);
+
+        // Bridge v2 marker tracks current boot_id.
+        assert!(!has_bridge_v2_marker_for_boot(&dir, "boot-b"));
+        write_bridge_v2_marker_for_boot(&dir, "boot-b").unwrap();
+        assert!(has_bridge_v2_marker_for_boot(&dir, "boot-b"));
+        assert!(!has_bridge_v2_marker_for_boot(&dir, "boot-c"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sockcreate_clear_writes_newline_and_guard_resets_on_early_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyazygisk_utils_sockcreate_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing_primary = dir.join("missing_thread_self");
+        let fallback_attr = dir.join("sockcreate");
+        fs::write(&fallback_attr, b"u:r:zygote:s0").unwrap();
+
+        // Direct empty context write must actually emit `b"\n"` (not a 0-byte no-op).
+        write_sockcreate_to(&missing_primary, &fallback_attr, "").unwrap();
+        assert_eq!(fs::read(&fallback_attr).unwrap()[0], b'\n');
+
+        // Guard sets context and resets it via `b"\n"` even on early `?` error exit.
+        let early_err = (|| -> Result<()> {
+            let _guard = SockcreateResetGuard::try_set_to(
+                missing_primary.clone(),
+                fallback_attr.clone(),
+                "u:r:su:s0",
+            )
+            .expect("guard should arm");
+            assert_eq!(&fs::read(&fallback_attr).unwrap()[..9], b"u:r:su:s0");
+            anyhow::bail!("simulated early send error");
+        })();
+        assert!(early_err.is_err());
+        assert_eq!(fs::read(&fallback_attr).unwrap()[0], b'\n');
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

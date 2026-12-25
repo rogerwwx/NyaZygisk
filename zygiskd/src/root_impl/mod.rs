@@ -5,7 +5,7 @@
 //! It supports APatch, KernelSU, and Magisk. The active root solution is detected
 //! once at startup and cached for all subsequent calls.
 
-mod apatch;
+pub(crate) mod apatch;
 mod kernelsu;
 pub(crate) mod magisk;
 
@@ -39,14 +39,19 @@ fn detect_root() -> RootImpl {
     let ksu_version = kernelsu::detect_version();
     let magisk_version = magisk::detect_version();
 
-    let detections = [
-        apatch_version.is_some(),
-        ksu_version.is_some(),
-        magisk_version.is_some(),
-    ];
-    let detection_count = detections.iter().filter(|&&x| x).count();
+    let mut found = Vec::new();
+    if apatch_version.is_some() {
+        found.push("APatch");
+    }
+    if ksu_version.is_some() {
+        found.push("KernelSU");
+    }
+    if magisk_version.is_some() {
+        found.push("Magisk");
+    }
 
-    if detection_count > 1 {
+    if found.len() > 1 {
+        log::warn!("Multiple root implementations detected: {}", found.join(", "));
         return RootImpl::Multiple;
     }
 
@@ -79,8 +84,10 @@ pub fn setup() {
     ROOT_IMPL
         .set(detected)
         .expect("setup() should only be called once");
-    if detected == RootImpl::Magisk {
-        magisk::init();
+    match detected {
+        RootImpl::APatch => apatch::init(),
+        RootImpl::Magisk => magisk::init(),
+        _ => {}
     }
 }
 
@@ -96,6 +103,8 @@ pub fn get() -> &'static RootImpl {
 /// to persist in shared memory.
 pub fn is_cacheable() -> bool {
     match get() {
+        RootImpl::APatch => apatch::is_cacheable(),
+        RootImpl::KernelSU => false,
         RootImpl::Magisk => magisk::is_cacheable(),
         _ => true,
     }

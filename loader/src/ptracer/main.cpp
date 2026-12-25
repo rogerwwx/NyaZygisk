@@ -4,15 +4,19 @@
 #include <sys/ptrace.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "daemon.hpp"
+#include "init_bridge_protocol.hpp"
 #include "logging.hpp"
+#include "obfuscated_string.hpp"
 #include "utils.hpp"
 
 using namespace std::string_view_literals;
@@ -142,7 +146,8 @@ int handle_trace(int argc, char **argv) {
 
     bool hooked = false;
     bool deferred = false;
-    if (!trace_target(pid, mode, &hooked, require_idle, &deferred)) {
+    bool rollback_failed = false;
+    if (!trace_target(pid, mode, &hooked, require_idle, &deferred, &rollback_failed)) {
         g_traced_pid = 0;
         if (deferred) {
             fprintf(stderr, "recovery deferred for pid %d: target is no longer idle\n", pid);
@@ -156,10 +161,19 @@ int handle_trace(int argc, char **argv) {
         } else if (!require_idle && !is_running_target && cur_tracer == 0) {
             kill(pid, SIGCONT);
         }
+        if (rollback_failed) {
+            return TRACE_ROLLBACK_FAILED;
+        }
         return TRACE_FAILED;
     }
 
     g_traced_pid = 0;
+    if (rollback_failed) {
+        fprintf(stderr,
+                "error: %s pid %d PLT rollback failed; leaving bridge resident in passthrough\n",
+                target, pid);
+        return TRACE_ROLLBACK_FAILED;
+    }
     if (!hooked) {
         fprintf(stderr, "warning: %s pid %d took our library but got no hooks\n", target, pid);
         return TRACE_MAPPED_ONLY;
@@ -189,7 +203,15 @@ int main(int argc, char **argv) {
 
     const auto command = std::string_view(argv[sub_idx]);
     if (command == "trace"sv) {
-        zygiskd::Init(work_dir);
+        std::string init_arg(work_dir);
+        ScopedWipe wipe_init(init_arg);
+        std::array<char, init_bridge::kSaltHexLen + 1> salt{};
+        ScopedWipe wipe_salt(salt);
+        if (read_boot_salt(work_dir, salt.data(), salt.size()) == init_bridge::kSaltHexLen) {
+            init_arg.push_back('\x1f');
+            init_arg.append(salt.data(), init_bridge::kSaltHexLen);
+        }
+        zygiskd::Init(init_arg.c_str());
         std::vector<char *> trace_argv;
         trace_argv.reserve(static_cast<size_t>(argc - sub_idx + 1));
         trace_argv.push_back(argv[0]);

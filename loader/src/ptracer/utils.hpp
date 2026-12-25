@@ -1,6 +1,7 @@
 #pragma once
 #include <sys/ptrace.h>
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -94,9 +95,13 @@ uintptr_t push_string(int pid, struct user_regs_struct &regs, const char *str);
 uintptr_t push_bytes(int pid, struct user_regs_struct &regs, const void *data, size_t len);
 
 uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_addr,
-                      uintptr_t return_addr, std::vector<long> &args, bool *ok = nullptr);
+                      uintptr_t return_addr, std::vector<long> &args, bool *ok = nullptr,
+                      std::chrono::milliseconds timeout = std::chrono::milliseconds{0},
+                      bool honor_abort = false);
 
-bool wait_for_trace(int pid, int *status, int flags);
+bool wait_for_trace(int pid, int *status, int flags,
+                    std::chrono::milliseconds timeout = std::chrono::milliseconds{0},
+                    bool honor_abort = false);
 
 void request_ptrace_abort();
 bool is_ptrace_abort_requested();
@@ -168,3 +173,7 @@ bool is_poll_syscall(long number);
 /// \brief Checks whether \p pid is an untraced, running Zygote sleeping in its poll loop
 /// alongside an active system_server.
 bool is_zygote_idle(pid_t pid);
+
+/// \brief Reads and validates the 32-lowercase-hex per-boot socket salt from <work_dir>/.salt.
+/// Returns 32 on success (NUL-terminated in `out`), or 0 if absent/malformed.
+[[nodiscard]] size_t read_boot_salt(std::string_view work_dir, char *out, size_t out_cap);

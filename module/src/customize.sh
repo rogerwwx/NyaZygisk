@@ -10,7 +10,7 @@ MIN_MAGISK_VERSION=@MIN_MAGISK_VERSION@
 
 if [ "$BOOTMODE" ] && [ "$APATCH" ]; then
   ui_print "- Installing from APatch app"
-  if ! [ "$APATCH_VER_CODE" ] || [ "$APATCH_VER_CODE" -lt "$MIN_APATCH_VERSION" ]; then
+  if ! [ "$APATCH_VER_CODE" -ge "$MIN_APATCH_VERSION" ] 2>/dev/null; then
     ui_print "*********************************************************"
     ui_print "! APatch version is too old!"
     ui_print "! Please update APatch to latest version"
@@ -25,18 +25,18 @@ if [ "$BOOTMODE" ] && [ "$APATCH" ]; then
 elif [ "$BOOTMODE" ] && [ "$KSU" ]; then
   ui_print "- Installing from KernelSU app"
   ui_print "- KernelSU version: $KSU_KERNEL_VER_CODE (kernel) + $KSU_VER_CODE (ksud)"
-  if ! [ "$KSU_KERNEL_VER_CODE" ] || [ "$KSU_KERNEL_VER_CODE" -lt "$MIN_KSU_VERSION" ]; then
+  if ! [ "$KSU_KERNEL_VER_CODE" -ge "$MIN_KSU_VERSION" ] 2>/dev/null; then
     ui_print "*********************************************************"
     ui_print "! KernelSU version is too old!"
     ui_print "! Please update KernelSU to latest version"
     abort    "*********************************************************"
-  elif [ "$KSU_KERNEL_VER_CODE" -ge "$MAX_KSU_VERSION" ]; then
+  elif [ "$KSU_KERNEL_VER_CODE" -ge "$MAX_KSU_VERSION" ] 2>/dev/null; then
     ui_print "*********************************************************"
     ui_print "! KernelSU version too large!"
     ui_print "! Support for KernelSU (variant) could be incomplete"
     ui_print "*********************************************************"
   fi
-  if ! [ "$KSU_VER_CODE" ] || [ "$KSU_VER_CODE" -lt "$MIN_KSUD_VERSION" ]; then
+  if ! [ "$KSU_VER_CODE" -ge "$MIN_KSUD_VERSION" ] 2>/dev/null; then
     ui_print "*********************************************************"
     ui_print "! ksud version is too old!"
     ui_print "! Please update KernelSU Manager to latest version"
@@ -50,7 +50,7 @@ elif [ "$BOOTMODE" ] && [ "$KSU" ]; then
   fi
 elif [ "$BOOTMODE" ] && [ "$MAGISK_VER_CODE" ]; then
   ui_print "- Installing from Magisk app"
-  if [ "$MAGISK_VER_CODE" -lt "$MIN_MAGISK_VERSION" ]; then
+  if ! [ "$MAGISK_VER_CODE" -ge "$MIN_MAGISK_VERSION" ] 2>/dev/null; then
     ui_print "*********************************************************"
     ui_print "! Magisk version is too old!"
     ui_print "! Please update Magisk to latest version"
@@ -67,7 +67,7 @@ VERSION=$(grep_prop version "${TMPDIR}/module.prop")
 ui_print "- Installing NyaZygisk $VERSION"
 
 # check android
-if [ "$API" -lt 25 ]; then
+if ! [ "$API" -ge 25 ] 2>/dev/null; then
   ui_print "! Unsupported sdk: $API"
   abort "! Minimal supported sdk is 25 (Android 7.1)"
 else
@@ -106,6 +106,7 @@ fi
 
 ui_print "- Extracting module files"
 extract "$ZIPFILE" 'module.prop'               "$MODPATH"
+cp -af "$MODPATH/module.prop" "$MODPATH/module.prop.orig"
 extract "$ZIPFILE" 'spoof.prop'                "$MODPATH"
 extract "$ZIPFILE" 'spoof-props.sh'            "$MODPATH"
 extract "$ZIPFILE" 'migrate-state.sh'          "$MODPATH"
@@ -193,8 +194,24 @@ set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/lib64" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 set_perm "$MODPATH/spoof.prop" 0 0 0600
-set_perm "$MODPATH/late-load.sh" 0 0 0755
-set_perm "$MODPATH/cleanup.sh" 0 0 0755
+for sh_script in \
+  spoof-props.sh \
+  post-fs-data.sh \
+  late-load.sh \
+  post-mount.sh \
+  hotinstall.sh \
+  service.sh \
+  uninstall.sh \
+  emulated-soft-reboot.sh \
+  cleanup.sh
+do
+  [ -f "$MODPATH/$sh_script" ] && set_perm "$MODPATH/$sh_script" 0 0 0755
+done
+
+if [ -d /data/adb/service.d ] || mkdir -p /data/adb/service.d 2>/dev/null; then
+  cp -af "$MODPATH/cleanup.sh" /data/adb/service.d/.nz_cleanup.sh 2>/dev/null || true
+  chmod 0755 /data/adb/service.d/.nz_cleanup.sh 2>/dev/null || true
+fi
 
 # If Huawei's Maple is enabled, system_server is created with a special way which is out of Zygisk's control
 HUAWEI_MAPLE_ENABLED=$(grep_prop ro.maple.enable)

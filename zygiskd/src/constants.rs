@@ -13,15 +13,30 @@ use std::sync::atomic::AtomicU32;
 // These are set at compile time from environment variables.
 
 /// The minimum compatible version of APatch.
-pub const MIN_APATCH_VERSION: i32 = unwrap_ctx!(parse_i32(env!("MIN_APATCH_VERSION")));
+pub const MIN_APATCH_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN_APATCH_VERSION") {
+    Some(v) => v,
+    None => "10762",
+}));
 /// The minimum compatible version of KernelSU.
-pub const MIN_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(env!("MIN_KSU_VERSION")));
+pub const MIN_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN_KSU_VERSION") {
+    Some(v) => v,
+    None => "10940",
+}));
 /// The maximum compatible version of KernelSU.
-pub const MAX_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(env!("MAX_KSU_VERSION")));
+pub const MAX_KSU_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MAX_KSU_VERSION") {
+    Some(v) => v,
+    None => "50000",
+}));
 /// The minimum compatible version of Magisk.
-pub const MIN_MAGISK_VERSION: i32 = unwrap_ctx!(parse_i32(env!("MIN_MAGISK_VERSION")));
+pub const MIN_MAGISK_VERSION: i32 = unwrap_ctx!(parse_i32(match option_env!("MIN_MAGISK_VERSION") {
+    Some(v) => v,
+    None => "26402",
+}));
 /// The version of the NeoZygisk daemon itself.
-pub const ZKSU_VERSION: &str = env!("ZKSU_VERSION");
+pub const ZKSU_VERSION: &str = match option_env!("ZKSU_VERSION") {
+    Some(v) => v,
+    None => "v2.7.0-dev",
+};
 
 // --- Configuration Constants ---
 
@@ -54,6 +69,20 @@ pub const MONITOR_LOCK_NAME: &str = "init_monitor.lock";
 pub const BRIDGE_LIB_NAME: &str = "libsys_bridge.so";
 /// Dynamic `zn_modules.txt` target file read by `libsys_bridge.so` (`<work_dir>/init_targets`).
 pub const INIT_TARGETS_FILE_NAME: &str = "init_targets";
+/// Cross-zygote flock filename inside the work directory (`<work_dir>/.ul`) used by
+/// `DaemonSocketAction::AcquireUnshareLock` to serialize zygote64/zygote32 init unshare.
+pub const UNSHARE_LOCK_NAME: &str = ".ul";
+/// Per-boot random socket salt file inside the work directory (`<work_dir>/.salt`).
+pub const SOCKET_SALT_NAME: &str = ".salt";
+/// Per-boot marker indicating v2.7.1+ `libsys_bridge.so` (32-hex salted event socket)
+/// was installed during the current boot (`<work_dir>/.bridge_v2`).
+pub const BRIDGE_V2_MARKER_NAME: &str = ".bridge_v2";
+/// Persistent bootloop sentinel written right before PID 1 `--init-agent` injection
+/// and removed once the bridge proves live (`<work_dir>/.injecting`).
+pub const INIT_INJECTING_SENTINEL: &str = ".injecting";
+/// Persistent diagnostic note written when a stale `.injecting` sentinel is observed
+/// across a reboot (`<work_dir>/.abort_msg`).
+pub const INIT_ABORT_MSG: &str = ".abort_msg";
 
 /// Exit codes returned by `zygisk-ptrace{64,32} trace ...`.
 pub const TRACE_OK: i32 = 0;
@@ -61,7 +90,6 @@ pub const TRACE_OK: i32 = 0;
 pub const TRACE_FAILED: i32 = 1;
 pub const TRACE_MAPPED_ONLY: i32 = 2;
 pub const TRACE_DEFERRED: i32 = 3;
-#[allow(dead_code)]
 pub const TRACE_ROLLBACK_FAILED: i32 = 4;
 
 // --- IPC Constants ---
@@ -141,8 +169,11 @@ pub enum DaemonSocketAction {
     /// Same target plan as `GetZnPlan`, but backed by regular files labeled
     /// `u:object_r:system_file:s0` under `<TMP_PATH>/zn_libs` (passed to the target
     /// as an open fd, never by path) for non-zygote services whose SELinux domain
-    /// forbids `su:memfd_file`. Must stay last to match `SocketAction` in `daemon.hpp`.
+    /// forbids `su:memfd_file`.
     GetZnFilePlan,
+    /// Acquires an exclusive cross-zygote `flock` on `<TMP_PATH>/.ul` held for the
+    /// lifetime of the connection. Must stay last to match `SocketAction` in `daemon.hpp`.
+    AcquireUnshareLock,
 }
 
 bitflags! {
