@@ -22,6 +22,12 @@ allow zygote su memfd_file { getattr read write map execute }
 allow zygote ksu memfd_file { getattr read write map execute }
 allow zygote nsfs file { getattr open read }
 
+# Chained ZN hooks inside artd (loaded via ZN_OTHER) fall back to a memfd-backed RX stub
+# when anonymous execmem is denied. These memfds are created inside artd itself rather than
+# received from the root daemon.
+allow artd artd_tmpfs file { getattr read write map execute }
+allow artd artd memfd_file { getattr read write map execute }
+
 # A module library reaches a specializing process as a memfd passed over the control
 # socket, and the receiver needs read and write on it to accept the descriptor at all plus
 # execute to dlopen it. The label depends on the platform: an anonymous memfd is

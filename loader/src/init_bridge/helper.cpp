@@ -133,6 +133,22 @@ const char *path_basename(const char *path) {
     return slash ? slash + 1 : path;
 }
 
+// Forward versioned ART APEX artd launches to the monitor so ZN_OTHER's lazy canonical
+// matching can still catch `path=/apex/com.android.art/bin/artd` rules written before the
+// symlink resolved. The monitor still skips injection unless a module targets artd.
+bool is_artd_path(const char *path) {
+    static constexpr char kArtd[] = "/apex/com.android.art/bin/artd";
+    static constexpr char kArtApexPrefix[] = "/apex/com.android.art@";
+    static constexpr char kArtdSuffix[] = "/bin/artd";
+    if (strcmp(path, kArtd) == 0) return true;
+    const size_t prefix_len = sizeof(kArtApexPrefix) - 1;
+    const size_t suffix_len = sizeof(kArtdSuffix) - 1;
+    const size_t len = strlen(path);
+    return len > prefix_len + suffix_len &&
+           strncmp(path, kArtApexPrefix, prefix_len) == 0 &&
+           strcmp(path + len - suffix_len, kArtdSuffix) == 0;
+}
+
 bool read_self_pid_ns(char (&out)[64]) {
     const long n =
         syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/ns/pid", out, sizeof(out) - 1);
@@ -208,6 +224,7 @@ bool matches_path_rules(const char *path, const TargetTable &tbl) {
         strstr(base, "stub_zygote") != nullptr) {
         return true;
     }
+    if (is_artd_path(path)) return true;
     for (size_t i = 0; i < tbl.count; ++i) {
         const auto &rule = tbl.rules[i];
         if (rule.is_path) {
